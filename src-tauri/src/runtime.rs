@@ -19,11 +19,19 @@ pub struct RuntimeContext {
 
 tokio::task_local! {
     static CONTEXT: RuntimeContext;
+    static FORCE_RESTART: bool;
 }
 
 /// Scope each queue task independently. spawn_blocking must explicitly receive token().
 pub async fn scope<T>(context: RuntimeContext, future: impl Future<Output = T>) -> T {
     CONTEXT.scope(context, future).await
+}
+
+pub async fn restart_scope<T>(restart: bool, future: impl Future<Output = T>) -> T {
+    FORCE_RESTART.scope(restart, future).await
+}
+pub fn is_forced_restart() -> bool {
+    FORCE_RESTART.try_with(|restart| *restart).unwrap_or(false)
 }
 
 pub fn current() -> Option<RuntimeContext> {
@@ -95,6 +103,21 @@ pub async fn acquire_vlm() -> Result<ChannelPermit> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn explicit_restart_is_scoped_and_retry_defaults_to_resume() {
+        assert!(!is_forced_restart());
+        restart_scope(true, async {
+            assert!(is_forced_restart());
+            restart_scope(false, async {
+                assert!(!is_forced_restart());
+            })
+            .await;
+            assert!(is_forced_restart());
+        })
+        .await;
+        assert!(!is_forced_restart());
+    }
 
     #[tokio::test]
     async fn channels_are_independent_and_waiting_is_cancellable() {

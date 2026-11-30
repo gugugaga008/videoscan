@@ -88,8 +88,19 @@ impl QueueManager {
             }
         }
     }
+    pub fn context(&self, token: CancellationToken) -> crate::runtime::RuntimeContext {
+        crate::runtime::RuntimeContext {
+            token,
+            extract_slots: self.extract_slots.clone(),
+            vlm_slots: self.vlm_slots.clone(),
+            extract_active: self.extract_active.clone(),
+            vlm_active: self.vlm_active.clone(),
+        }
+    }
     pub fn has_active(&self) -> bool {
         !self.active.lock().unwrap().is_empty()
+            || self.extract_active.load(Ordering::SeqCst) > 0
+            || self.vlm_active.load(Ordering::SeqCst) > 0
     }
     pub fn snapshot(&self) -> Result<QueueSnapshot> {
         let c = self.store.load_settings().concurrency;
@@ -111,10 +122,28 @@ impl QueueManager {
         self.broadcast();
     }
     pub fn enqueue(&self, ids: &[String], kind: &str) -> Result<Vec<QueueTask>> {
+        self.enqueue_with_restart(ids, kind, false)
+    }
+    pub fn enqueue_with_restart(
+        &self,
+        ids: &[String],
+        kind: &str,
+        restart: bool,
+    ) -> Result<Vec<QueueTask>> {
         if !["full", "extract", "overview", "detail"].contains(&kind) {
             bail!("未知任务类型");
         }
-        let tasks = self.store.enqueue_tasks(ids, kind)?;
+        let transition = self.transitions.lock().unwrap();
+        let mut tasks = self.store.enqueue_tasks(ids, kind)?;
+        if restart {
+            for task in &mut tasks {
+                if task.status == "queued" {
+                    task.current_stage = "restart".into();
+                    self.store.update_queue_task(task)?;
+                }
+            }
+        }
+        drop(transition);
         self.wake();
         Ok(tasks)
     }
@@ -235,6 +264,25 @@ impl QueueManager {
             manager.broadcast();
         };
         let mut settings = self.store.load_settings();
+        // A project's bound preset is resolved per task, not merely shown as a UI badge.
+        if task.project_id != "default" {
+            if let Ok(Some(project)) = self.store.get_project(&task.project_id) {
+                if let Ok(presets) = self.store.get_prompt_presets() {
+                    if let Some(p) = presets
+                        .into_iter()
+                        .find(|p| p.id == project.default_preset_id)
+                    {
+                        settings.prompts.active_preset_id = p.id;
+                        settings.prompts.overview_system_prompt = p.overview_system_prompt;
+                        settings.prompts.overview_user_prompt = p.overview_user_prompt;
+                        settings.prompts.detail_system_prompt = p.detail_system_prompt;
+                        settings.prompts.detail_user_prompt = p.detail_user_prompt;
+                        settings.prompts.merge_system_prompt = p.merge_system_prompt;
+                        settings.prompts.merge_user_prompt = p.merge_user_prompt;
+                    }
+                }
+            }
+        }
         // Resolve private FFmpeg before handing work to the pipeline.
         let root = self.store.data_dir();
         if let Some((path, _)) =
@@ -254,31 +302,34 @@ impl QueueManager {
             extract_active: self.extract_active.clone(),
             vlm_active: self.vlm_active.clone(),
         };
-        let result = crate::runtime::scope(context, async {
-            match task.task_kind.as_str() {
-                "extract" => {
-                    pipeline::run_stage_extract(&self.store, &settings, &video_id, on_progress)
+        let result = crate::runtime::scope(
+            context,
+            crate::runtime::restart_scope(task.current_stage == "restart", async {
+                match task.task_kind.as_str() {
+                    "extract" => {
+                        pipeline::run_stage_extract(&self.store, &settings, &video_id, on_progress)
+                            .await
+                    }
+                    "overview" => {
+                        pipeline::run_stage_overview(&self.store, &settings, &video_id, on_progress)
+                            .await
+                    }
+                    "detail" => {
+                        pipeline::run_stage_detail_and_enrich(
+                            &self.store,
+                            &settings,
+                            &video_id,
+                            on_progress,
+                        )
                         .await
+                    }
+                    _ => {
+                        pipeline::run_full_pipeline(&self.store, &settings, &video_id, on_progress)
+                            .await
+                    }
                 }
-                "overview" => {
-                    pipeline::run_stage_overview(&self.store, &settings, &video_id, on_progress)
-                        .await
-                }
-                "detail" => {
-                    pipeline::run_stage_detail_and_enrich(
-                        &self.store,
-                        &settings,
-                        &video_id,
-                        on_progress,
-                    )
-                    .await
-                }
-                _ => {
-                    pipeline::run_full_pipeline(&self.store, &settings, &video_id, on_progress)
-                        .await
-                }
-            }
-        })
+            }),
+        )
         .await;
         let transition = self.transitions.lock().unwrap();
         if let Ok(tasks) = self.store.list_queue_tasks() {
@@ -322,7 +373,19 @@ mod tests {
             .unwrap();
         let video_id = imported.imported[0].id.clone();
         let manager = QueueManager::new(store.clone()).unwrap();
-        let task = manager.enqueue(&[video_id], "full").unwrap().remove(0);
+        let task = manager
+            .enqueue_with_restart(&[video_id], "full", true)
+            .unwrap()
+            .remove(0);
+        assert_eq!(task.current_stage, "restart");
+        assert_eq!(
+            store
+                .get_queue_task(&task.id)
+                .unwrap()
+                .unwrap()
+                .current_stage,
+            "restart"
+        );
         let mut running = task.clone();
         running.status = "running".into();
         running.current_stage = "detail".into();

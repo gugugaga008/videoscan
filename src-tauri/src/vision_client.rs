@@ -7,6 +7,7 @@ use crate::runtime;
 use anyhow::{anyhow, Context, Result};
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
+use futures_util::StreamExt;
 use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, RETRY_AFTER};
@@ -16,7 +17,103 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::net::IpAddr;
 use std::path::Path;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use std::time::{Duration, Instant};
+
+#[derive(Clone)]
+struct StreamCallback {
+    on_chunk: Arc<dyn Fn(&str) + Send + Sync>,
+    delivered: Arc<AtomicBool>,
+}
+tokio::task_local! { static STREAM_CALLBACK: StreamCallback; }
+
+/// Stream a text-only merge while retaining non-streaming OpenAI-compatible providers.
+/// Once content has arrived, a transport failure is not replayed (avoids duplicate billing).
+pub async fn call_text_model_streaming<F: Fn(&str) + Send + Sync + 'static>(
+    endpoint: &ModelEndpoint,
+    system: &str,
+    user: &str,
+    options: &VisionRequestOptions,
+    on_chunk: F,
+) -> Result<VisionCallResult> {
+    STREAM_CALLBACK
+        .scope(
+            StreamCallback {
+                on_chunk: Arc::new(on_chunk),
+                delivered: Arc::new(AtomicBool::new(false)),
+            },
+            call_vision_model_with_options(endpoint, system, user, &[], 0, 90, options),
+        )
+        .await
+}
+
+async fn response_text(response: reqwest::Response) -> Result<String, reqwest::Error> {
+    let is_stream = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.contains("text/event-stream"));
+    if !is_stream {
+        return response.text().await;
+    }
+    let callback = STREAM_CALLBACK.try_with(Clone::clone).ok();
+    let mut stream = response.bytes_stream();
+    let mut buffer = Vec::new();
+    let mut content = String::new();
+    let mut usage = Value::Null;
+    let mut model = String::new();
+    let mut done = false;
+    while let Some(chunk) = stream.next().await {
+        buffer.extend_from_slice(&chunk?);
+        while let Some(end) = buffer.iter().position(|b| *b == b'\n') {
+            let line: Vec<_> = buffer.drain(..=end).collect();
+            let line = String::from_utf8_lossy(&line);
+            let Some(data) = line.trim().strip_prefix("data:").map(str::trim) else {
+                continue;
+            };
+            if data == "[DONE]" {
+                done = true;
+                continue;
+            }
+            let Ok(value) = serde_json::from_str::<Value>(data) else {
+                continue;
+            };
+            if let Some(name) = value.get("model").and_then(Value::as_str) {
+                model = name.into();
+            }
+            if value.get("usage").is_some_and(Value::is_object) {
+                usage = value["usage"].clone();
+            }
+            if let Some(text) = value
+                .pointer("/choices/0/delta/content")
+                .and_then(Value::as_str)
+            {
+                content.push_str(text);
+                if let Some(cb) = &callback {
+                    cb.delivered.store(true, Ordering::SeqCst);
+                    (cb.on_chunk)(text);
+                }
+            }
+            if value
+                .pointer("/choices/0/finish_reason")
+                .is_some_and(|v| !v.is_null())
+            {
+                done = true;
+            }
+        }
+    }
+    // Missing completion marker must not turn a truncated response into a completed stage.
+    if !done {
+        return Ok(json!({"error":"流式响应在完成前中断"}).to_string());
+    }
+    Ok(
+        json!({"model":model,"choices":[{"message":{"content":content}}],"usage":usage})
+            .to_string(),
+    )
+}
 
 #[derive(Debug, Clone)]
 pub struct VisionCallResult {
@@ -231,7 +328,7 @@ async fn request_json(
                     let status = response.status();
                     retry_after = response.headers().get(RETRY_AFTER)
                         .and_then(|value| value.to_str().ok()).and_then(|value| value.parse::<u64>().ok());
-                    let text = response.text().await?;
+                    let text = response_text(response).await?;
                     Ok::<_, reqwest::Error>((status, text))
                 } => result,
             }
@@ -259,7 +356,10 @@ async fn request_json(
             Err(error) => {
                 // A timeout can occur while receiving headers or the body. Authentication,
                 // invalid headers and normal connection errors do not get replayed.
-                if !error.is_timeout() {
+                let partial = STREAM_CALLBACK
+                    .try_with(|cb| cb.delivered.load(Ordering::SeqCst))
+                    .unwrap_or(false);
+                if !error.is_timeout() || partial {
                     return Err(error).context("请求模型接口失败");
                 }
                 anyhow!("请求模型接口超时: {}", error)
@@ -361,8 +461,12 @@ pub async fn call_vision_model_with_options(
         Value::Array(content_parts)
     };
     messages.push(json!({ "role": "user", "content": user_content }));
-    let body = json!({ "model": endpoint.model.trim(), "messages": messages,
+    let mut body = json!({ "model": endpoint.model.trim(), "messages": messages,
         "temperature": endpoint.temperature, "max_tokens": endpoint.max_tokens });
+    if STREAM_CALLBACK.try_with(|_| ()).is_ok() {
+        body["stream"] = json!(true);
+        body["stream_options"] = json!({"include_usage":true});
+    }
     let parsed = request_json(
         &client,
         &chat_completions_url(&endpoint.base_url),
@@ -591,6 +695,48 @@ mod tests {
             extract_active: Arc::new(AtomicUsize::new(0)),
             vlm_active: Arc::new(AtomicUsize::new(0)),
         }
+    }
+
+    #[tokio::test]
+    async fn streaming_preserves_split_utf8_usage_and_real_chunks() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let request = read_request(&mut socket).await;
+            assert!(request.contains("\"stream\":true"));
+            let body = format!(
+                "data: {}\n\ndata: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+                json!({"model":"stream-model","choices":[{"delta":{"content":"真实"}}]}),
+                json!({"choices":[{"delta":{"content":"流式"},"finish_reason":"stop"}]}),
+                json!({"usage":{"prompt_tokens":10,"completion_tokens":4,"total_tokens":14},"choices":[]})
+            );
+            socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",body.len()).as_bytes()).await.unwrap();
+            for chunk in body.as_bytes().chunks(7) {
+                socket.write_all(chunk).await.unwrap();
+                tokio::task::yield_now().await;
+            }
+        });
+        let chunks = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let received = chunks.clone();
+        let endpoint = ModelEndpoint {
+            base_url: format!("http://{address}/v1"),
+            model: "stream-model".into(),
+            ..Default::default()
+        };
+        let result = call_text_model_streaming(
+            &endpoint,
+            "system",
+            "merge",
+            &VisionRequestOptions::default(),
+            move |text| received.lock().unwrap().push(text.into()),
+        )
+        .await
+        .unwrap();
+        server.await.unwrap();
+        assert_eq!(result.content, "真实流式");
+        assert_eq!(result.usage.total_tokens, 14);
+        assert_eq!(*chunks.lock().unwrap(), vec!["真实", "流式"]);
     }
 
     #[tokio::test]

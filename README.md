@@ -1,41 +1,52 @@
-# VideoScan · 智能视频分层视觉分析桌面工具
+# VideoScan v1.0 · 本地优先视频视觉分析
 
-基于 **Tauri 2 + Rust + TypeScript (React)** 构建的本地优先桌面应用，完整实现从「自适应抽帧」到「分层粗看→细看→融合描述」的一站式视觉大模型视频分析工作流：
+**Tauri 2.12.x + Rust（Edition 2021）+ React 19 + TypeScript 5 + Vite 6**。保留原生自适应抽帧引擎，完整实现「总览 → 局部细看 → 融合 → 检索消费」工作流。不依赖 Python，不进行音频转写。
 
-```
-视频文件/文件夹
-  └─▶ [1. 原生 Rust 自适应抽帧器]  全局+8×8分块帧差 · 时间分桶保底 · 等画面稳定 · 清晰度过滤 · 可选去重
-        └─▶ [2. 合成总览大图]       默认 5×5 网格 · 左上角 MM:SS/TOTAL 高亮角标 · 底部编号与热度标签
-              └─▶ [3. 视觉模型总览]   全部大图送给任意 OpenAI 兼容视觉模型（提示词可自由修改）
-                    ├─▶ 输出：总体描述 + 自动标签 + 时间线 + 精彩片段标注
-                    └─▶ 挑出：若干「细节较多、值得放大细看」的时间片段（支持人工审核/增删/微调）
-                          └─▶ [4. 局部高精度二次抽帧]   仅对选中片段高密度重抽并择优保留最清晰帧
-                                └─▶ [5. 视觉模型细节精看 & 描述融合]
-                                      └─▶ 将细节描写自然增补到原总体描述，持久化入库并导出 Markdown / JSON
-```
+## 立即使用
 
-## 核心特性
+- 直接运行：`src-tauri/target/release/videoscan.exe`
+- 安装包：`src-tauri/target/release/bundle/nsis/VideoScan_1.0.0_x64-setup.exe`
+- 完整验收、真实命令输出和边界说明：[交付报告](docs/06-DELIVERY-REPORT.md)。
 
-- **零 Python 依赖的原生 Rust 抽帧引擎**：完整移植自 `frame_picker.py`，借助系统 `ffmpeg / ffprobe` 与 Rust 多线程并行抽取，速度快、内存低、无黑框闪烁。
-- **任意 OpenAI 兼容视觉模型**：支持阿里云百炼 (Qwen-VL)、OpenRouter、OpenAI、SiliconFlow、Ollama 本地部署以及自定义代理接口；支持**总览模型与细节精看模型分开配置**（省成本 + 高精度）。
-- **提示词工坊 (Prompt Studio)**：三阶段提示词（总览 / 细节精看 / 融合增强）全部可自由编辑，内置通用整理、旅行 Vlog、录屏教程三种场景预设与变量快捷插入。
-- **双模式控制**：既支持单视频/文件夹批量「一键全流程」，也支持每个阶段单独重跑、改提示词重跑、人工微调细节片段区间后再进入二阶段细看。
-- **本地 SQLite 持久化与全文检索**：所有分析结果、标签、时间线、细节片段与画面文字自动入库，支持按关键词和标签秒级检索，一键复制或导出 Markdown 报告。
+首次启动按三步引导操作：
 
-## 环境要求
+1. 检测 FFmpeg/FFprobe；缺失时从国内镜像安装到私有目录，或手动指定已有组件路径。
+2. 添加 OpenAI 兼容供应商并测试连接，在「阶段模型分配」分别配置总览、细节、融合、追问。支持百炼、OpenRouter、OpenAI、SiliconFlow、Ollama 及自定义服务。
+3. 选择数据目录并导入视频/文件夹。源视频不会被移动或修改；按项目组织并通过头尾指纹防重。
 
-1. **FFmpeg / FFprobe** 在系统 `PATH` 中（或在应用「模型与参数」页手动指定路径）。
-2. 开发构建环境：Node.js 20+、`pnpm`、Rust Toolchain (MSVC on Windows)。
+## 完整能力
 
-## 开发与运行
+- **本地抽帧**：帧差/分桶/稳定等待/质量检查/去重，5×5 总览图，淘汰帧及原因、封面与真实悬停刷帧。
+- **媒体资产**：项目与目录树、文件夹同步、收藏、网格/列表、批量归类；跨项目标签 AND/OR 与同义合并。
+- **五模式工作台**：真实视频与多轨跳播、可编辑成果、五步过程透视/实际 Prompt/原始 JSON/词级 Diff、帧画廊、带可点时间引用的多轮追问。
+- **执行控制**：本地抽帧/API 双通道并发、持久队列、上移/下移/置顶、暂停/取消与阶段恢复；主动重跑和失败续跑不同，后者避免重复调用已完成阶段。
+- **模型与提示词**：供应商/阶段路由分离、headers/模型拉取/延迟测试/费用，三套内置预设、自定义导入导出、项目绑定、三阶段 System/User Prompt 与真实 SSE 融合；也可零费用结构化融合。
+- **本地数据**：SQLite WAL、旧库迁移、自定义数据根目录、安全迁移回滚、空间统计、保护报告/大图/封面的清理与 ZIP 备份。
+- **桌面体验**：原型一致的无边框三栏、深/浅/系统主题、中英即时切换、减弱动画、托盘、三步引导。
 
-```bash
-# 安装前端依赖
+## 数据、安全与兼容性
+
+- `%APPDATA%/com.videoscan.desktop/bootstrap.json` 保存数据目录指针；业务库、产物、私有 FFmpeg 和备份都位于选定目录。
+- API Key 保存在本地数据库配置中；备份同样可能包含密钥，请妥善保存，不要公开分享。
+- 选择云模型时，总览图/细节帧与提示词会发送给所配置的供应商；使用本地 Ollama 可在本机处理。localhost/loopback 自动绕过代理。
+- 无损剪出使用 `-c copy`，受源关键帧限制；Windows WebView2 的视频格式支持取决于容器/编码。MP4/H.264 已实测，不支持的源可通过系统播放器打开。
+- 构建产物未签名，Windows 可能显示未知发布者提示。建议首次使用前在设置中确认数据目录与模型单价。
+
+## 开发与验收
+
+Windows 构建需要 Node.js 20+、pnpm、Rust MSVC 工具链、Visual Studio C++ Build Tools/Windows SDK；桌面运行需要 WebView2。
+
+```powershell
 pnpm install
-
-# 启动 Tauri 桌面开发模式
 pnpm tauri dev
 
-# 构建生产桌面安装包
-pnpm tauri build
+pnpm build
+cargo test --manifest-path src-tauri/Cargo.toml
+cargo check --manifest-path src-tauri/Cargo.toml
+node src/components/studio/verify-studio.mjs
+.\node_modules\.bin\tauri.cmd build --bundles nsis
 ```
+
+Rust 全量验收使用真实 FFmpeg/FFprobe，请保证测试时可以从 PATH 调用二者。开发/隔离验收可通过环境变量 `VIDEOSCAN_APP_DATA_DIR` 指定单独的 bootstrap 根目录；正常启动不必设置。
+
+产品规格按 [执行总纲](docs/00-EXECUTION-PLAN.md) 至 [验收清单](docs/05-ACCEPTANCE-AND-REVIEW-CHECKLIST.md) 阅读，视觉/交互真源为 [定稿原型](docs/prototype/videoscan-v1-prototype.html)。

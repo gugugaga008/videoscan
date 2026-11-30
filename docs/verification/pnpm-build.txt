@@ -1,0 +1,19 @@
+$ pnpm build
+Exit code: 0
+
+
+> videoscan@1.0.0 build E:\tools\videoScan
+> tsc && vite build
+
+vite v6.4.6 building for production...
+transforming...
+✓ 1684 modules transformed.
+rendering chunks...
+computing gzip size...
+dist/index.html                           0.44 kB │ gzip:   0.34 kB
+dist/assets/VideoStudio-cXX5cHt4.css     26.07 kB │ gzip:   5.15 kB
+dist/assets/index-CmYq518O.css           54.08 kB │ gzip:  10.84 kB
+dist/assets/SettingsLayout-v28WzHcO.js   23.69 kB │ gzip:   6.61 kB
+dist/assets/VideoStudio-DdGkzOOG.js      92.19 kB │ gzip:  26.14 kB
+dist/assets/index-9z1FypB9.js           426.68 kB │ gzip: 127.44 kB
+✓ built in 1.45s

@@ -1478,7 +1478,15 @@ fn validate_task(t: &QueueTask) -> Result<()> {
     ensure!(
         matches!(
             t.current_stage.as_str(),
-            "idle" | "extract" | "overview" | "detail" | "enrich" | "merge" | "completed"
+            "idle"
+                | "restart"
+                | "extract"
+                | "overview"
+                | "detail"
+                | "enrich"
+                | "merge"
+                | "completed"
+                | "done"
         ),
         "未知任务阶段"
     );

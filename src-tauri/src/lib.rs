@@ -411,8 +411,16 @@ mod desktop {
         state: State<AppState>,
         video_ids: Vec<String>,
         task_kind: String,
+        restart: Option<bool>,
     ) -> Cmd<Vec<QueueTask>> {
-        state.queue.enqueue(&video_ids, &task_kind).map_err(error)
+        if restart.unwrap_or(false) {
+            state
+                .queue
+                .enqueue_with_restart(&video_ids, &task_kind, true)
+                .map_err(error)
+        } else {
+            state.queue.enqueue(&video_ids, &task_kind).map_err(error)
+        }
     }
     #[tauri::command]
     fn list_queue_tasks(state: State<AppState>) -> Cmd<QueueSnapshot> {
@@ -523,11 +531,17 @@ mod desktop {
         video_id: String,
         question: String,
     ) -> Cmd<ChatMessage> {
-        ask_video::ask(
-            &state.store,
-            &state.store.load_settings(),
-            &video_id,
-            &question,
+        let context = state
+            .queue
+            .context(tokio_util::sync::CancellationToken::new());
+        crate::runtime::scope(
+            context,
+            ask_video::ask(
+                &state.store,
+                &state.store.load_settings(),
+                &video_id,
+                &question,
+            ),
         )
         .await
         .map_err(error)
@@ -570,6 +584,46 @@ mod desktop {
         dest_path: String,
     ) -> Cmd<String> {
         fs::write(&dest_path, get_markdown_report(state, video_id)?).map_err(error)?;
+        Ok(dest_path)
+    }
+
+    #[tauri::command]
+    fn export_json_report(
+        state: State<AppState>,
+        video_id: String,
+        dest_path: String,
+    ) -> Cmd<String> {
+        let record = video(&state.store, &video_id).map_err(error)?;
+        fs::write(
+            &dest_path,
+            serde_json::to_vec_pretty(&record).map_err(error)?,
+        )
+        .map_err(error)?;
+        Ok(dest_path)
+    }
+    #[tauri::command]
+    fn save_frame_image(
+        state: State<AppState>,
+        video_id: String,
+        frame_path: String,
+        dest_path: String,
+    ) -> Cmd<String> {
+        let record = video(&state.store, &video_id).map_err(error)?;
+        let source = fs::canonicalize(&frame_path).map_err(error)?;
+        let known = record
+            .extraction
+            .iter()
+            .flat_map(|e| e.frames.iter().chain(&e.rejected_frames))
+            .chain(record.detail_results.iter().flat_map(|d| d.frames.iter()))
+            .any(|frame| fs::canonicalize(&frame.path).ok().as_ref() == Some(&source));
+        if !known {
+            return Err("仅可保存该视频已抽取的帧".into());
+        }
+        let dest = PathBuf::from(&dest_path);
+        if fs::canonicalize(&dest).ok().as_ref() == Some(&source) {
+            return Ok(dest_path);
+        }
+        fs::copy(&source, &dest).map_err(error)?;
         Ok(dest_path)
     }
 
@@ -703,7 +757,9 @@ mod desktop {
                 save_custom_preset,
                 delete_custom_preset,
                 get_markdown_report,
-                export_markdown_report
+                export_markdown_report,
+                export_json_report,
+                save_frame_image
             ])
             .run(tauri::generate_context!())
             .expect("无法启动 VideoScan");

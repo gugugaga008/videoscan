@@ -951,7 +951,7 @@ where
         let completed = if let Some(detail) = record
             .detail_results
             .iter()
-            .find(|detail| detail.segment_id == segment.id)
+            .find(|detail| detail.segment_id == segment.id && !runtime::is_forced_restart())
             .cloned()
         {
             let segment = segment.clone();
@@ -1201,7 +1201,8 @@ where
         ];
         let user = render_template(&settings.prompts.merge_user_prompt, &vars);
         let system = render_template(&settings.prompts.merge_system_prompt, &vars);
-        let can_reuse = !changed
+        let can_reuse = !runtime::is_forced_restart()
+            && !changed
             && record
                 .enriched
                 .as_ref()
@@ -1227,14 +1228,26 @@ where
                 ),
                 "info",
             );
-            let response = call_vision_model_with_options(
+            let stream_callback = callback.clone();
+            let stream_video = record.id.clone();
+            let response = crate::vision_client::call_text_model_streaming(
                 &route.endpoint,
                 &system,
                 &user,
-                &[],
-                0,
-                90,
                 &request_options(settings, &route),
+                move |chunk| {
+                    emit_event(
+                        &stream_callback,
+                        &stream_video,
+                        "enrich",
+                        0.95,
+                        "正在流式融合细节",
+                        "info",
+                        None,
+                        None,
+                        Some(chunk),
+                    )
+                },
             )
             .await?;
             let value = extract_json_value(&response.content).unwrap_or_else(|| json!({}));
@@ -1317,7 +1330,7 @@ where
     let start = Instant::now();
     runtime::check_cancelled()?;
     let mut record = load_video(store, video_id)?;
-    if !validate_extraction(&record).await? {
+    if runtime::is_forced_restart() || !validate_extraction(&record).await? {
         record = run_stage_extract(store, settings, video_id, on_progress.clone()).await?;
     } else {
         emit_progress(
@@ -1329,7 +1342,7 @@ where
             "info",
         );
     }
-    if !overview_result_valid(&record) {
+    if runtime::is_forced_restart() || !overview_result_valid(&record) {
         record = run_stage_overview(store, settings, video_id, on_progress.clone()).await?;
     } else {
         emit_progress(

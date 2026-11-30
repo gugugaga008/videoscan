@@ -1,0 +1,12 @@
+[
+  {
+    "path": "src-tauri/target/release/videoscan.exe",
+    "bytes": 19539968,
+    "sha256": "22205ef8aaccf06ac27fd9b078024a889e5b8308ab967353200a4854771b0421"
+  },
+  {
+    "path": "src-tauri/target/release/bundle/nsis/VideoScan_1.0.0_x64-setup.exe",
+    "bytes": 5153513,
+    "sha256": "be06710eeaa8ec1f5340a8d6c57f3d42be00079f5e015a241d4d27e8fde098f1"
+  }
+]

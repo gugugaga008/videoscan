@@ -32,7 +32,8 @@ export function ProcessingAnimStage({ task, video, events, demoToken = 0 }: { ta
   const segment = [...events].reverse().find(event => event.activeSegment)?.activeSegment;
   const activeSegment = segment || video?.overview?.detailSegments.find(item => item.enabled);
   const stream = useMemo(() => events.filter(event => processingPhase(event.stage) === 4).map(event => event.streamChunk ?? "").join(""), [events]);
-  const summary = demo ? t("anim.demoSummary").slice(0, Math.max(0, tick - 60) * 5) : stream || video?.enriched?.enrichedSummary || "";
+  const partialSummary = stream.match(/"enriched_summary"\s*:\s*"((?:\\.|[^"\\])*)/)?.[1]?.replace(/\\n/g, "\n").replace(/\\"/g, '"');
+  const summary = demo ? t("anim.demoSummary").slice(0, Math.max(0, tick - 60) * 5) : video?.enriched?.enrichedSummary || partialSummary || stream;
   const tags = demo ? (tick > 77 ? [t("anim.demoTag1"), t("anim.demoTag2")] : []) : video ? collectVideoTags(video).slice(0, 3) : [];
   const sheetPath = video?.extraction?.contactSheets[0];
   const detailPath = video?.detailResults.at(-1)?.contactSheets[0] || paths.at(-1);

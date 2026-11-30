@@ -1,0 +1,23 @@
+$ 实际 release WebView2 UI 验收（隔离数据目录）
+Exit code: 0
+
+PASS 原型 46px/68px/244px 布局
+PASS Ctrl+K 单行
+PASS 真实封面图 asset protocol 加载
+PASS 真实 video 播放本地资源
+PASS 工作台模式 2 未崩溃
+PASS 工作台模式 3 未崩溃
+PASS 工作台模式 4 未崩溃
+PASS 工作台模式 5 未崩溃
+PASS 设置 7 分区
+PASS 设置分区 1 真实渲染
+PASS 设置分区 2 真实渲染
+PASS 设置分区 3 真实渲染
+PASS 设置分区 4 真实渲染
+PASS 设置分区 5 真实渲染
+PASS 设置分区 6 真实渲染
+PASS 设置分区 7 真实渲染
+PASS English 即时切换
+PASS 全局搜索自动聚焦
+PASS 搜索命中真实入库的 OCR 与片段
+PASS 搜索结果穿透跳播到真实视频秒数
