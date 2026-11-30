@@ -17,6 +17,7 @@ pub mod vision_client;
 
 #[cfg(not(test))]
 mod desktop {
+    use std::collections::HashMap;
     use crate::{
         ask_video, clip_exporter,
         cover_worker::CoverWorker,
@@ -46,6 +47,8 @@ mod desktop {
         pub diagnostics: Arc<Diagnostics>,
         pub updater: Arc<UpdaterManager>,
         pub scheduler: Arc<SchedulerManager>,
+        /// Live ask-video request cancellation tokens by request id.
+        pub ask_tokens: std::sync::Mutex<HashMap<String, tokio_util::sync::CancellationToken>>,
     }
     type Cmd<T> = std::result::Result<T, String>;
     fn diagnostic_result(result: Result<ErrorLogItem>) -> Option<String> {
@@ -920,24 +923,59 @@ mod desktop {
     }
     #[tauri::command]
     async fn ask_video(
+        app: AppHandle,
         state: State<'_, AppState>,
         video_id: String,
         question: String,
-    ) -> Cmd<ChatMessage> {
-        let context = state
-            .queue
-            .context(tokio_util::sync::CancellationToken::new());
-        crate::runtime::scope(
+        request_id: String,
+    ) -> Cmd<()> {
+        if request_id.trim().is_empty() {
+            return Err("请求 ID 无效".into());
+        }
+        let token = tokio_util::sync::CancellationToken::new();
+        state
+            .ask_tokens
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(request_id.clone(), token.clone());
+        let store = state.store.clone();
+        let settings = store.load_settings();
+        let app_handle = app.clone();
+        let context = state.queue.context(token.clone());
+        let result = crate::runtime::scope(
             context,
-            ask_video::ask(
-                &state.store,
-                &state.store.load_settings(),
+            ask_video::ask_streaming(
+                &store,
+                &settings,
                 &video_id,
                 &question,
+                &request_id,
+                token,
+                move |event| {
+                    let _ = app_handle.emit("ask-video-stream", event);
+                },
             ),
         )
-        .await
-        .map_err(error)
+        .await;
+        state
+            .ask_tokens
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&request_id);
+        result.map_err(error)?;
+        Ok(())
+    }
+    #[tauri::command]
+    fn cancel_ask_video(state: State<AppState>, request_id: String) -> Cmd<()> {
+        if let Some(token) = state
+            .ask_tokens
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&request_id)
+        {
+            token.cancel();
+        }
+        Ok(())
     }
     #[tauri::command]
     fn list_video_chats(state: State<AppState>, video_id: String) -> Cmd<Vec<ChatMessage>> {
@@ -1108,6 +1146,7 @@ mod desktop {
                     diagnostics: diagnostics.clone(),
                     updater: updater.clone(),
                     scheduler: scheduler.clone(),
+                    ask_tokens: std::sync::Mutex::new(HashMap::new()),
                 });
                 scheduler.start();
                 let _ = diagnostics.record_message(
@@ -1243,6 +1282,7 @@ mod desktop {
                 update_detail_segments,
                 export_video_clip,
                 ask_video,
+                cancel_ask_video,
                 list_video_chats,
                 clear_video_chats,
                 get_prompt_presets,

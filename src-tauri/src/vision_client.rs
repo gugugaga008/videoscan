@@ -23,10 +23,91 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
+#[derive(Debug, Clone)]
+pub enum StreamDelta {
+    /// Chain-of-thought: delta.reasoning_content / delta.reasoning, or text inside
+    /// a `…` block carried inside delta.content.
+    Reasoning(String),
+    /// Final answer text: delta.content outside any thinking block.
+    Content(String),
+}
+
+/// Streaming state machine that splits `…` blocks embedded in a content
+/// stream. Tag text may straddle chunk boundaries, so a short tail is held back
+/// until it can be proven not to be (part of) a tag prefix.
+#[derive(Debug, Default)]
+struct ThinkTagSplitter {
+    in_think: bool,
+    pending: String,
+}
+
+/// Longest suffix of `text` that equals a proper prefix of `tag` (bytes are safe:
+/// both tags are pure ASCII).
+fn partial_tag_suffix_len(text: &str, tag: &str) -> usize {
+    let bytes = text.as_bytes();
+    let tag = tag.as_bytes();
+    for keep in (1..tag.len().min(bytes.len())).rev() {
+        if &bytes[bytes.len() - keep..] == &tag[..keep] {
+            return keep;
+        }
+    }
+    0
+}
+
+impl ThinkTagSplitter {
+    const OPEN: &'static str = "<think>";
+    const CLOSE: &'static str = "</think>";
+    fn feed(&mut self, text: &str) -> (String, String) {
+        let mut combined = std::mem::take(&mut self.pending);
+        combined.push_str(text);
+        let mut reasoning = String::new();
+        let mut content = String::new();
+        let mut rest = combined.as_str();
+        loop {
+            let tag = if self.in_think { Self::CLOSE } else { Self::OPEN };
+            match rest.find(tag) {
+                Some(position) => {
+                    let (head, tail) = rest.split_at(position);
+                    if self.in_think {
+                        reasoning.push_str(head);
+                    } else {
+                        content.push_str(head);
+                    }
+                    rest = &tail[tag.len()..];
+                    self.in_think = !self.in_think;
+                }
+                None => {
+                    let keep = partial_tag_suffix_len(rest, tag);
+                    let emit = &rest[..rest.len() - keep];
+                    if self.in_think {
+                        reasoning.push_str(emit);
+                    } else {
+                        content.push_str(emit);
+                    }
+                    self.pending = rest[rest.len() - keep..].to_owned();
+                    break;
+                }
+            }
+        }
+        (reasoning, content)
+    }
+    /// End of stream: flush any held-back partial tag into the current channel.
+    fn flush(&mut self) -> String {
+        let tail = std::mem::take(&mut self.pending);
+        if self.in_think {
+            String::new() // truncated thinking stays out of the visible answer
+        } else {
+            tail
+        }
+    }
+}
+
 #[derive(Clone)]
 struct StreamCallback {
-    on_chunk: Arc<dyn Fn(&str) + Send + Sync>,
+    on_delta: Arc<dyn Fn(&StreamDelta) + Send + Sync>,
     delivered: Arc<AtomicBool>,
+    reasoning_text: Arc<std::sync::Mutex<String>>,
+    splitter: Arc<std::sync::Mutex<ThinkTagSplitter>>,
 }
 tokio::task_local! { static STREAM_CALLBACK: StreamCallback; }
 
@@ -42,10 +123,60 @@ pub async fn call_text_model_streaming<F: Fn(&str) + Send + Sync + 'static>(
     STREAM_CALLBACK
         .scope(
             StreamCallback {
-                on_chunk: Arc::new(on_chunk),
+                on_delta: Arc::new(move |delta| {
+                    if let StreamDelta::Content(text) = delta {
+                        on_chunk(text);
+                    }
+                }),
                 delivered: Arc::new(AtomicBool::new(false)),
+                reasoning_text: Arc::new(std::sync::Mutex::new(String::new())),
+                splitter: Arc::new(std::sync::Mutex::new(ThinkTagSplitter::default())),
             },
             call_vision_model_with_options(endpoint, system, user, &[], 0, 90, options),
+        )
+        .await
+}
+
+/// Images + streaming reasoning/answer duals: used by ask-video. Fully wired into
+/// the adaptive degrade ladder and the provider request pacer.
+pub async fn call_vision_model_streaming<F>(
+    endpoint: &ModelEndpoint,
+    system_prompt: &str,
+    user_prompt: &str,
+    image_paths: &[String],
+    resize_max_width: u32,
+    jpeg_quality: u8,
+    options: &VisionRequestOptions,
+    on_delta: F,
+) -> Result<VisionCallResult>
+where
+    F: Fn(&StreamDelta) + Send + Sync + 'static,
+{
+    let reasoning_text = Arc::new(std::sync::Mutex::new(String::new()));
+    let observed = reasoning_text.clone();
+    STREAM_CALLBACK
+        .scope(
+            StreamCallback {
+                on_delta: Arc::new(move |delta| {
+                    if let StreamDelta::Reasoning(text) = delta {
+                        let mut sink = observed.lock().unwrap_or_else(|e| e.into_inner());
+                        sink.push_str(text);
+                    }
+                    on_delta(delta);
+                }),
+                delivered: Arc::new(AtomicBool::new(false)),
+                reasoning_text,
+                splitter: Arc::new(std::sync::Mutex::new(ThinkTagSplitter::default())),
+            },
+            call_vision_model_with_options(
+                endpoint,
+                system_prompt,
+                user_prompt,
+                image_paths,
+                resize_max_width,
+                jpeg_quality,
+                options,
+            ),
         )
         .await
 }
@@ -63,6 +194,7 @@ async fn response_text(response: reqwest::Response) -> Result<String, reqwest::E
     let mut stream = response.bytes_stream();
     let mut buffer = Vec::new();
     let mut content = String::new();
+    let mut reasoning = String::new();
     let mut usage = Value::Null;
     let mut model = String::new();
     let mut done = false;
@@ -87,14 +219,47 @@ async fn response_text(response: reqwest::Response) -> Result<String, reqwest::E
             if value.get("usage").is_some_and(Value::is_object) {
                 usage = value["usage"].clone();
             }
+            // Reasoning models: DeepSeek-style delta.reasoning_content / .reasoning
+            // and non-streaming message.reasoning_content / .reasoning aliases.
+            let reasoning_delta = ["reasoning_content", "reasoning"]
+                .iter()
+                .find_map(|field| {
+                    value
+                        .pointer(&format!("/choices/0/delta/{field}"))
+                        .or_else(|| value.pointer(&format!("/choices/0/message/{field}")))
+                        .and_then(Value::as_str)
+                });
+            if let Some(text) = reasoning_delta {
+                reasoning.push_str(text);
+                if let Some(cb) = &callback {
+                    (cb.on_delta)(&StreamDelta::Reasoning(text.to_owned()));
+                }
+            }
             if let Some(text) = value
                 .pointer("/choices/0/delta/content")
                 .and_then(Value::as_str)
             {
-                content.push_str(text);
-                if let Some(cb) = &callback {
-                    cb.delivered.store(true, Ordering::SeqCst);
-                    (cb.on_chunk)(text);
+                // Embedded `…` blocks inside delta.content are split into
+                // reasoning vs. answer by the streaming state machine.
+                let (think_delta, content_delta) = match &callback {
+                    Some(cb) => {
+                        let mut splitter = cb.splitter.lock().unwrap_or_else(|e| e.into_inner());
+                        splitter.feed(text)
+                    }
+                    None => (String::new(), text.to_owned()),
+                };
+                if !think_delta.is_empty() {
+                    reasoning.push_str(&think_delta);
+                    if let Some(cb) = &callback {
+                        (cb.on_delta)(&StreamDelta::Reasoning(think_delta));
+                    }
+                }
+                if !content_delta.is_empty() {
+                    content.push_str(&content_delta);
+                    if let Some(cb) = &callback {
+                        cb.delivered.store(true, Ordering::SeqCst);
+                        (cb.on_delta)(&StreamDelta::Content(content_delta));
+                    }
                 }
             }
             if value
@@ -105,12 +270,19 @@ async fn response_text(response: reqwest::Response) -> Result<String, reqwest::E
             }
         }
     }
+    if let Some(cb) = &callback {
+        let mut splitter = cb.splitter.lock().unwrap_or_else(|e| e.into_inner());
+        let tail = splitter.flush();
+        if !tail.is_empty() {
+            content.push_str(&tail);
+        }
+    }
     // Missing completion marker must not turn a truncated response into a completed stage.
     if !done {
         return Ok(json!({"error":"流式响应在完成前中断","usage":usage}).to_string());
     }
     Ok(
-        json!({"model":model,"choices":[{"message":{"content":content}}],"usage":usage})
+        json!({"model":model,"choices":[{"message":{"content":content,"reasoning_content":reasoning}}],"usage":usage})
             .to_string(),
     )
 }
@@ -1114,9 +1286,10 @@ pub async fn test_model_endpoint(endpoint: &ModelEndpoint) -> Result<String> {
 /// Remove inline chain-of-thought blocks (```...```, <thinking>, <reasoning>)
 /// that reasoning models emit before the JSON body. An unclosed block (truncated
 /// output) drops everything after its opening tag.
-pub fn strip_reasoning_blocks(text: &str) -> String {
+pub fn split_reasoning(text: &str) -> (String, String) {
     const OPENS: [&str; 3] = ["<think>", "<thinking>", "<reasoning>"];
     const CLOSES: [&str; 3] = ["</think>", "</thinking>", "</reasoning>"];
+    let mut reasoning = String::new();
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     'scan: while let Some(position) = rest.find('<') {
@@ -1126,9 +1299,14 @@ pub fn strip_reasoning_blocks(text: &str) -> String {
             if let Some(remainder) = tail.strip_prefix(open) {
                 match remainder.find(close) {
                     Some(end) => {
+                        reasoning.push_str(&remainder[..end]);
                         rest = &remainder[end + close.len()..];
                     }
-                    None => return out, // truncated reasoning tail: drop the rest
+                    None => {
+                        // Truncated reasoning tail: keep it as reasoning, drop from body.
+                        reasoning.push_str(remainder);
+                        return (reasoning, out);
+                    }
                 }
                 continue 'scan;
             }
@@ -1137,7 +1315,12 @@ pub fn strip_reasoning_blocks(text: &str) -> String {
         rest = &rest[position + 1..];
     }
     out.push_str(rest);
-    out
+    (reasoning, out)
+}
+
+/// Body text with all reasoning blocks removed.
+pub fn strip_reasoning_blocks(text: &str) -> String {
+    split_reasoning(text).1
 }
 
 /// Repair trailing commas (",}" / ",]") that strict JSON parsers reject but some
@@ -1325,6 +1508,162 @@ mod tests {
         assert!(!notices[0].contains("H_draft_c2d8"));
         drop(notices);
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn streaming_emits_reasoning_and_content_deltas_from_both_protocols() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let think_open = "<think>";
+        let think_close = "</think>";
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let request = read_request(&mut socket).await;
+            assert!(request.contains("\"stream\":true"));
+            let body = format!(
+                "data: {}
+
+data: {}
+
+data: {}
+
+data: {}
+
+data: {}
+
+data: [DONE]
+
+",
+                // Protocol 1: DeepSeek-style delta.reasoning_content fields.
+                json!({"model":"reasoning-model","choices":[{"delta":{"reasoning_content":"先分析"}}]}),
+                json!({"choices":[{"delta":{"reasoning_content":"画面结构…"}}]}),
+                json!({"choices":[{"delta":{"content":"答案在 [00:04]。"}}]}),
+                json!({"choices":[{"delta":{"content":"结束"},"finish_reason":"stop"}]}),
+                json!({"usage":{"prompt_tokens":10,"completion_tokens":6,"total_tokens":16},"choices":[]})
+            );
+            socket
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK
+Content-Type: text/event-stream
+Content-Length: {}
+Connection: close
+
+",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            for chunk in body.as_bytes().chunks(9) {
+                socket.write_all(chunk).await.unwrap();
+                tokio::task::yield_now().await;
+            }
+        });
+        let endpoint = ModelEndpoint {
+            base_url: format!("http://{address}/v1"),
+            model: "reasoning-model".into(),
+            ..Default::default()
+        };
+        let deltas = Arc::new(std::sync::Mutex::new(Vec::<StreamDelta>::new()));
+        let received = deltas.clone();
+        let result = call_vision_model_streaming(
+            &endpoint,
+            "system",
+            "user",
+            &[],
+            0,
+            90,
+            &VisionRequestOptions::default(),
+            move |delta| received.lock().unwrap().push(delta.clone()),
+        )
+        .await
+        .unwrap();
+        server.await.unwrap();
+        assert_eq!(result.content, "答案在 [00:04]。结束");
+        assert_eq!(result.reasoning_content, "先分析画面结构…");
+        assert_eq!(result.usage.total_tokens, 16);
+        {
+            let deltas = deltas.lock().unwrap();
+            assert!(
+                deltas
+                    .iter()
+                    .filter(|delta| matches!(delta, StreamDelta::Reasoning(text) if text.contains("画面结构")))
+                    .count()
+                    >= 1
+            );
+            assert!(deltas.iter().any(|delta| matches!(delta, StreamDelta::Content(text) if text.contains("00:04"))));
+        }
+
+        // Protocol 2: inline {think_open}…{think_close} blocks inside delta.content.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let open_tag = think_open.clone();
+        let close_tag = think_close.clone();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            read_request(&mut socket).await;
+            // The open tag itself is split across two SSE chunks to exercise the
+            // holdback state machine.
+            let body = format!(
+                "data: {}
+
+data: {}
+
+data: {}
+
+data: [DONE]
+
+",
+                json!({"choices":[{"delta":{"content": format!("{open_tag}推理")}}]}),
+                json!({"choices":[{"delta":{"content": format!("完成{close_tag}正文")}}]}),
+                json!({"choices":[{"delta":{"content":"回答"},"finish_reason":"stop"}]})
+            );
+            socket
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK
+Content-Type: text/event-stream
+Content-Length: {}
+Connection: close
+
+",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            socket.write_all(body.as_bytes()).await.unwrap();
+        });
+        let endpoint = ModelEndpoint {
+            base_url: format!("http://{address}/v1"),
+            model: "reasoning-model".into(),
+            ..Default::default()
+        };
+        let deltas = Arc::new(std::sync::Mutex::new(Vec::<StreamDelta>::new()));
+        let received = deltas.clone();
+        let result = call_vision_model_streaming(
+            &endpoint,
+            "system",
+            "user",
+            &[],
+            0,
+            90,
+            &VisionRequestOptions::default(),
+            move |delta| received.lock().unwrap().push(delta.clone()),
+        )
+        .await
+        .unwrap();
+        server.await.unwrap();
+        assert_eq!(result.content, "正文回答");
+        assert_eq!(result.reasoning_content, "推理完成");
+        {
+            let deltas = deltas.lock().unwrap();
+            assert!(deltas.iter().any(|delta| matches!(delta, StreamDelta::Reasoning(text) if text.contains("推理"))));
+            assert!(deltas.iter().any(|delta| matches!(delta, StreamDelta::Content(text) if text.contains("正文"))));
+        }
     }
 
     #[tokio::test]

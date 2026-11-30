@@ -1,7 +1,7 @@
 import { reportFrontendFailure } from "../common/frontendErrors";
 import { SafeImage } from "../common/SafeImage";
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
-import { ArrowDown, ArrowRight, ExternalLink, Film, Pause, Play, Plus, Scissors, Zap } from "lucide-react";
+import { ArrowDown, ArrowRight, ExternalLink, Film, Pause, Play, Plus, Scissors, X, Zap } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent } from "react";
 import { useI18n } from "../../i18n";
 import { api } from "../../api";
@@ -59,6 +59,8 @@ export function TimelinePlayerMode({ active = true }: { active?: boolean }) {
   const [clipLabel, setClipLabel] = useState("");
   const [customClip, setCustomClip] = useState(false);
   const [clipError, setClipError] = useState("");
+  const [clipEditorOpen, setClipEditorOpen] = useState(false);
+  const clipDialog = useRef<HTMLDialogElement>(null);
   const probeTimer = useRef<number | undefined>(undefined);
   const liveSeekTimer = useRef<number | undefined>(undefined);
   const liveSeekTarget = useRef(0);
@@ -282,6 +284,8 @@ export function TimelinePlayerMode({ active = true }: { active?: boolean }) {
     };
   }, []);
 
+  useEffect(() => { if (clipEditorOpen) clipDialog.current?.showModal(); }, [clipEditorOpen]);
+
   const togglePlay = useCallback(() => {
     const element = player.current;
     if (!element) return;
@@ -367,7 +371,7 @@ export function TimelinePlayerMode({ active = true }: { active?: boolean }) {
 
   const clipValid = validRange(clipStart, clipEnd, duration);
   const progress = duration > 0 ? Math.max(0, Math.min(100, currentTime / duration * 100)) : 0;
-  return <div>
+  return <div className="sw-timeline-mode">
     <div className="sw-toolbar">
       <p className="sw-muted">{t("studio.player.hint")}</p>
       <button type="button" className="sw-button" onClick={() => setLayout((value) => value === "right" ? "bottom" : "right")}>
@@ -525,6 +529,7 @@ export function TimelinePlayerMode({ active = true }: { active?: boolean }) {
                 </select></label>
               </div>
               <button type="button" className="sw-button sw-violet" disabled={Boolean(busy) || duration <= 0 || !video.overview} title={!video.overview ? t("studio.player.markNeedsOverview") : undefined} onClick={() => void markDetail()}><Plus size={14} />{t("studio.player.markDetail")}</button>
+              <button type="button" className="sw-button" disabled={Boolean(busy) || duration <= 0} onClick={() => setClipEditorOpen(true)}><Scissors size={14} />{t("studio.player.clip")}</button>
             </div>
             <form className="sw-seek-form" onSubmit={(event) => {
               event.preventDefault(); const sec = parseTime(seekText);
@@ -551,19 +556,23 @@ export function TimelinePlayerMode({ active = true }: { active?: boolean }) {
             </div>
           </div>
         </div>
-        <form className="sw-card sw-clip-editor" onSubmit={(event) => { event.preventDefault(); if (!clipValid) { setClipError(t("studio.player.clipInvalid")); return; } setClipError(""); void exportClip(clipStart, clipEnd, clipLabel.trim() || t("studio.player.clipDefault", { time: clock(clipStart) })); }}>
-          <h3>{t("studio.player.clipTitle")}</h3>
-          <div className="sw-clip-fields">
-            <label className="sw-field"><span>{t("studio.player.clipStart")}</span><input type="number" min="0" max={duration || undefined} step="0.1" value={Number.isFinite(clipStart) ? clipStart : ""} onChange={(event) => { setClipStart(event.target.valueAsNumber); setCustomClip(true); }} required /></label>
-            <label className="sw-field"><span>{t("studio.player.clipEnd")}</span><input type="number" min="0" max={duration || undefined} step="0.1" value={Number.isFinite(clipEnd) ? clipEnd : ""} onChange={(event) => { setClipEnd(event.target.valueAsNumber); setCustomClip(true); }} required /></label>
-            <label className="sw-field"><span>{t("studio.player.clipLabel")}</span><input value={clipLabel} onChange={(event) => { setClipLabel(event.target.value); setCustomClip(true); }} /></label>
+        {clipEditorOpen && <dialog ref={clipDialog} className="sw-dialog sw-clip-dialog" aria-labelledby="sw-clip-title" onCancel={(event) => { event.preventDefault(); if (!busy) setClipEditorOpen(false); }}>
+          <div className="sw-dialog-inner">
+            <div className="sw-card-header"><h3 id="sw-clip-title">{t("studio.player.clipTitle")}</h3><button type="button" className="sw-icon-button" aria-label={t("studio.close")} disabled={Boolean(busy)} onClick={() => setClipEditorOpen(false)}><X size={16} /></button></div>
+            <form className="sw-clip-form" onSubmit={(event) => { event.preventDefault(); if (!clipValid) { setClipError(t("studio.player.clipInvalid")); return; } setClipError(""); void exportClip(clipStart, clipEnd, clipLabel.trim() || t("studio.player.clipDefault", { time: clock(clipStart) })).then(() => setClipEditorOpen(false)); }}>
+              <div className="sw-clip-fields">
+                <label className="sw-field"><span>{t("studio.player.clipStart")}</span><input type="number" min="0" max={duration || undefined} step="0.1" value={Number.isFinite(clipStart) ? clipStart : ""} onChange={(event) => { setClipStart(event.target.valueAsNumber); setCustomClip(true); }} required /></label>
+                <label className="sw-field"><span>{t("studio.player.clipEnd")}</span><input type="number" min="0" max={duration || undefined} step="0.1" value={Number.isFinite(clipEnd) ? clipEnd : ""} onChange={(event) => { setClipEnd(event.target.valueAsNumber); setCustomClip(true); }} required /></label>
+                <label className="sw-field"><span>{t("studio.player.clipLabel")}</span><input value={clipLabel} onChange={(event) => { setClipLabel(event.target.value); setCustomClip(true); }} /></label>
+              </div>
+              <div className="sw-toolbar"><div className="sw-actions">
+                <button type="button" className="sw-button sw-small" onClick={() => { setClipStart(Math.round(currentTime * 10) / 10); setCustomClip(true); }}>{t("studio.player.useCurrentStart")}</button>
+                <button type="button" className="sw-button sw-small" onClick={() => { setClipEnd(Math.round(currentTime * 10) / 10); setCustomClip(true); }}>{t("studio.player.useCurrentEnd")}</button>
+              </div><button type="submit" className="sw-button sw-amber" disabled={Boolean(busy) || !clipValid}><Scissors size={14} />{t("studio.player.clip")}</button></div>
+              {clipError && <p className="sw-error" role="alert">{clipError}</p>}
+            </form>
           </div>
-          <div className="sw-toolbar"><div className="sw-actions">
-            <button type="button" className="sw-button sw-small" onClick={() => { setClipStart(Math.round(currentTime * 10) / 10); setCustomClip(true); }}>{t("studio.player.useCurrentStart")}</button>
-            <button type="button" className="sw-button sw-small" onClick={() => { setClipEnd(Math.round(currentTime * 10) / 10); setCustomClip(true); }}>{t("studio.player.useCurrentEnd")}</button>
-          </div><button type="submit" className="sw-button sw-amber" disabled={Boolean(busy) || !clipValid}><Scissors size={14} />{t("studio.player.clip")}</button></div>
-          {clipError && <p className="sw-error" role="alert">{clipError}</p>}
-        </form>
+        </dialog>}
       </div>
       <section className="sw-story-panel">
         <div className="sw-card-header"><h3>{t("studio.player.story")}</h3><span className="sw-badge">{t("studio.count.segments", { count: stories.length })}</span></div>

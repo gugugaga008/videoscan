@@ -47,7 +47,7 @@
 .delete-result li, .delete-result p { overflow-wrap: anywhere; white-space: pre-wrap; }
 
 /* Queue: six compact columns and a capped reading width on ultrawide displays */
-.queue-container { max-width: 1280px; width: 100%; margin: 0 auto; min-width: 0; }
+.queue-container { max-width: min(1440px, 100%); width: 100%; margin: 0 auto; min-width: 0; }
 .queue-topbar { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
 .task-queue-view .queue-rows { overflow-x: auto; padding: 1px; }
 .task-queue-view .q-item {

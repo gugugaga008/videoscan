@@ -541,6 +541,17 @@ export interface ChatCitation {
   label: string;
 }
 
+export interface AskStreamEvent {
+  requestId: string;
+  videoId: string;
+  phase: "preparing" | "thinking" | "answering" | "done" | "error" | "cancelled";
+  statusText: string;
+  reasoningDelta: string | null;
+  contentDelta: string | null;
+  message: ChatMessage | null;
+  error: string | null;
+}
+
 export interface ChatMessage {
   id: string;
   videoId: string;

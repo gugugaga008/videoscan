@@ -79,8 +79,14 @@ export function TaskQueueView({ navigationTarget,scheduler,onSchedulerRefresh,on
     return t(key) === key ? task.currentStage : t(key);
   };
   const focusTask = (id: string) => { setFocus(id); setCollapsedFocus(null); };
+  const statusSummary = t("queue.summary", {
+    running: tasks.filter(task => task.status === "running").length,
+    queued: tasks.filter(task => task.status === "queued").length,
+    done: tasks.filter(task => task.status === "completed").length,
+    failed: tasks.filter(task => task.status === "failed").length,
+  });
   return <section className="main-view task-queue-view">
-    <header className="page-topbar"><div className="queue-container queue-topbar"><div><h1><Zap size={19}/>{t("queue.title")}</h1><p>{t("queue.subtitle")}</p></div><div className="actions">{mode==="live"&&<>
+    <header className="page-topbar"><div className="queue-container queue-topbar"><div><h1><Zap size={19}/>{t("queue.title")}</h1><p>{statusSummary} · {t("queue.subtitle")}</p></div><div className="actions">{mode==="live"&&<>
       <button className="btn btn-sm" disabled={batchBusy || !!busy.size || !tasks.some(task => ["running", "queued"].includes(task.status))} onClick={() => void batch(tasks.filter(task => ["running", "queued"].includes(task.status)), api.pauseQueueTask)}><Pause size={13}/>{t("queue.pauseAll")}</button>
       <button className="btn btn-sm" disabled={batchBusy || !!busy.size || !tasks.some(task => task.status === "paused")} onClick={() => void batch(tasks.filter(task => task.status === "paused"), api.resumeQueueTask)}><Play size={13}/>{t("queue.resumeAll")}</button>
       <button className="btn btn-sm btn-soft" disabled={batchBusy || !!busy.size || !tasks.some(task => task.status === "failed")} onClick={() => void batch(tasks.filter(task => task.status === "failed"), api.retryQueueTask)}><RotateCcw size={13}/>{t("queue.retryFailed")}</button>

@@ -248,7 +248,7 @@ function VideoStudioSession({ video: inputVideo, onBack, onRefresh, onNotify, in
       </nav>
       {(error || video.errorMessage) && <div className="sw-alert" role="alert"><span>{error || video.errorMessage}</span>{error && <button type="button" className="sw-icon-button" aria-label={t("studio.dismiss")} onClick={() => setError("")}><X size={14} /></button>}</div>}
       {processing && progress && <div className="sw-progress-strip" role="status"><progress max={1} value={Math.max(0, Math.min(1, progress.progress))} /><span>{progress.message}</span></div>}
-      <div className={`sw-content ${mode === "ask" ? "sw-content-chat" : ""}`}>
+      <div className={`sw-content ${mode === "ask" ? "sw-content-chat" : mode === "timeline" ? "sw-content-player" : ""}`}>
         {modes.map((item) => <div key={item} role="tabpanel" id={`sw-panel-${item}`} aria-labelledby={`sw-tab-${item}`} hidden={mode !== item} className="sw-panel">
           {visited.has(item) && <>
             {item === "timeline" && <TimelinePlayerMode active={mode === "timeline"} />}

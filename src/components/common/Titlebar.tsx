@@ -11,11 +11,11 @@ import { errorText } from "./UI";
 
 interface Props {
   scheduler?:SchedulerStatus|null;onSchedule?:()=>void;
-  breadcrumb: string[]; running: number; appearance: AppearanceSettings;
+  breadcrumb: string[]; running: number; queued: number; appearance: AppearanceSettings;
   onSearch: () => void; onQueue: () => void; onGuide: () => void; onUpdater?:()=>void;hasUpdate?:boolean;
   onAppearance: (next: Partial<AppearanceSettings>) => void; onNotify: (message: string) => void;
 }
-export function Titlebar({ scheduler,onSchedule, hasUpdate,onUpdater, breadcrumb, running, appearance, onSearch, onQueue, onGuide, onAppearance, onNotify }: Props) {
+export function Titlebar({ scheduler,onSchedule, hasUpdate,onUpdater, breadcrumb, running, queued, appearance, onSearch, onQueue, onGuide, onAppearance, onNotify }: Props) {
   const { t, language } = useI18n();
   const [maximized, setMaximized] = useState(false);
   useEffect(() => {
@@ -43,7 +43,7 @@ export function Titlebar({ scheduler,onSchedule, hasUpdate,onUpdater, breadcrumb
     <div className="titlebar-center"><button className="spotlight-trigger" onClick={onSearch} title={t("title.searchHint")}><span className="spotlight-trigger-left"><Search size={14}/><span>{t("title.search")}</span></span><kbd className="kbd">Ctrl + K</kbd></button></div>
     <div className="titlebar-right">
       {onSchedule&&<SchedulerPill status={scheduler??null} onClick={onSchedule}/>}
-      {running > 0 && <button className="live-pill" onClick={onQueue}><span className="pulse-dot"/>{t("title.running", { count: running })}</button>}
+      {running > 0 && <button className="live-pill" onClick={onQueue}><span className="pulse-dot"/>{queued > 0 ? t("title.runningQueued", { running, pending: running + queued }) : t("title.running", { count: running })}</button>}
       <button className="btn btn-sm quick-language" onClick={() => onAppearance({ language: language === "zh-CN" ? "en-US" : "zh-CN" })}>{t("title.language")}</button>
       <button className="btn btn-sm quick-theme" onClick={() => onAppearance({ theme: theme === "dark" ? "light" : theme === "light" ? "system" : "dark" })} title={t(`theme.${theme}`)}><ThemeIcon size={13}/><span>{t(`theme.${theme}Short`)}</span></button>
       <button className="btn btn-sm btn-soft quick-guide" onClick={onGuide}><CircleHelp size={13}/><span>{t("title.guide")}</span></button>

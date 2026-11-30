@@ -270,6 +270,13 @@ export const studioZhCN = {
   "studio.ask.historyError": "无法读取聊天记录：{message}",
   "studio.ask.cleared": "对话记录已清空",
   "studio.ask.enterHint": "Enter 发送 · Shift + Enter 换行",
+  "studio.ask.stop": "停止生成",
+  "studio.ask.thinking": "深度思考中…",
+  "studio.ask.thinkingSeconds": "深度思考中… ({seconds}s)",
+  "studio.ask.thoughtDone": "已完成思考（用时 {seconds}s）",
+  "studio.ask.viewThinking": "查看思考过程",
+  "studio.ask.hideThinking": "收起思考过程",
+  "studio.ask.stopped": "已停止生成，已生成内容已保存",
 } as const;
 
 export const studioEnUS: Record<keyof typeof studioZhCN, string> = {
@@ -544,6 +551,13 @@ export const studioEnUS: Record<keyof typeof studioZhCN, string> = {
   "studio.ask.historyError": "Could not load chat history: {message}",
   "studio.ask.cleared": "Conversation cleared",
   "studio.ask.enterHint": "Enter to send · Shift + Enter for a new line",
+  "studio.ask.stop": "Stop generating",
+  "studio.ask.thinking": "Thinking deeply…",
+  "studio.ask.thinkingSeconds": "Thinking deeply… ({seconds}s)",
+  "studio.ask.thoughtDone": "Finished thinking ({seconds}s)",
+  "studio.ask.viewThinking": "View thought process",
+  "studio.ask.hideThinking": "Hide thought process",
+  "studio.ask.stopped": "Generation stopped; the partial answer was saved",
 };
 
 export const studioMessages: Record<string, { zh: string; en: string }> = Object.fromEntries(
