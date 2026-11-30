@@ -1,403 +1,714 @@
-pub mod bitmap_font;
-pub mod runtime;
-pub mod queue_manager;
-pub mod ffmpeg_installer;
-pub mod clip_exporter;
 pub mod ask_video;
+pub mod bitmap_font;
+pub mod clip_exporter;
+pub mod ffmpeg_installer;
 pub mod frame_picker;
 pub mod models;
 pub mod pipeline;
+pub mod queue_manager;
+pub mod runtime;
 pub mod store;
 pub mod vision_client;
 
-use crate::frame_picker::{is_video_file, probe_video, resolve_binary};
-use crate::models::{
-    default_prompt_presets, AppSettings, DetailSegment, ModelEndpoint, PipelineProgressEvent,
-    PromptPreset, ToolStatus, VideoRecord,
-};
-use crate::pipeline::{
-    run_full_pipeline, run_stage_detail_and_enrich, run_stage_extract, run_stage_overview,
-};
-use crate::store::{render_markdown_report, AppStore};
-use crate::vision_client::test_model_endpoint;
-use chrono::Utc;
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use tauri::{AppHandle, Emitter, Manager, State};
-use uuid::Uuid;
-use walkdir::WalkDir;
+#[cfg(not(test))]
+mod desktop {
+    use crate::{
+        ask_video, clip_exporter, ffmpeg_installer, frame_picker,
+        models::*,
+        queue_manager::QueueManager,
+        store::{render_markdown_report, AppStore},
+        vision_client,
+    };
+    use anyhow::{anyhow, Result};
+    use std::{
+        fs,
+        path::{Path, PathBuf},
+        sync::Arc,
+    };
+    use tauri::{AppHandle, Emitter, Manager, State};
 
-pub struct AppState {
-    pub store: Arc<AppStore>,
-}
+    pub struct AppState {
+        pub store: Arc<AppStore>,
+        pub queue: Arc<QueueManager>,
+    }
+    type Cmd<T> = std::result::Result<T, String>;
+    fn error(e: impl std::fmt::Display) -> String {
+        e.to_string()
+    }
+    fn video(store: &AppStore, id: &str) -> Result<VideoRecord> {
+        store
+            .get_video(id)?
+            .ok_or_else(|| anyhow!("未找到视频记录"))
+    }
+    fn update(store: &AppStore, mut record: VideoRecord) -> Cmd<VideoRecord> {
+        record.updated_at = chrono::Utc::now().to_rfc3339();
+        store.upsert_video(&record).map_err(error)?;
+        Ok(record)
+    }
+    fn idle(state: &AppState) -> Cmd<()> {
+        if state.queue.has_active() {
+            Err("请先暂停或完成运行中的任务".into())
+        } else {
+            Ok(())
+        }
+    }
 
-fn sanitize_dir_name(stem: &str) -> String {
-    let cleaned: String = stem
-        .chars()
-        .map(|c| {
-            if c.is_alphanumeric() || c == '-' || c == '_' || (c as u32) > 127 {
-                c
-            } else {
-                '_'
-            }
+    #[tauri::command]
+    fn get_tool_status(state: State<AppState>) -> Cmd<ToolStatus> {
+        Ok(ffmpeg_installer::tool_status(
+            &state.store.load_settings(),
+            &state.store.data_dir(),
+        ))
+    }
+    #[tauri::command]
+    fn get_settings(state: State<AppState>) -> Cmd<AppSettings> {
+        Ok(state.store.load_settings())
+    }
+    #[tauri::command]
+    fn save_settings(state: State<AppState>, mut settings: AppSettings) -> Cmd<AppSettings> {
+        settings.concurrency.max_extract_workers =
+            settings.concurrency.max_extract_workers.clamp(1, 6);
+        settings.concurrency.max_vlm_workers = settings.concurrency.max_vlm_workers.clamp(1, 10);
+        settings.concurrency.max_retries = settings.concurrency.max_retries.min(5);
+        settings.picker.sheet_cols = settings.picker.sheet_cols.clamp(1, 5);
+        settings.picker.sheet_rows = settings.picker.sheet_rows.clamp(1, 6);
+        settings.picker.sample_fps = settings.picker.sample_fps.clamp(0.1, 30.0);
+        settings.picker.max_samples = settings.picker.max_samples.clamp(1, 72000);
+        settings.picker.sheet_cell_width = settings.picker.sheet_cell_width.clamp(120, 1280);
+        settings.detail_extraction.target_fps =
+            settings.detail_extraction.target_fps.clamp(0.1, 10.0);
+        settings.detail_extraction.max_frames_per_segment = settings
+            .detail_extraction
+            .max_frames_per_segment
+            .clamp(1, 100);
+        settings.detail_extraction.min_frames_per_segment = settings
+            .detail_extraction
+            .min_frames_per_segment
+            .clamp(1, settings.detail_extraction.max_frames_per_segment);
+        settings.detail_extraction.max_segments =
+            settings.detail_extraction.max_segments.clamp(1, 30);
+        settings.auto_run_detail_pass = settings.concurrency.auto_run_detail_pass;
+        settings.prompts.use_llm_merge = settings.model_routing.use_llm_merge;
+        settings.storage.data_dir = state.store.data_dir().to_string_lossy().into();
+        state.queue.configure(&settings.concurrency);
+        state.store.save_settings(&settings).map_err(error)?;
+        state.queue.wake();
+        Ok(state.store.load_settings())
+    }
+    #[tauri::command]
+    fn get_ffmpeg_mirrors() -> Cmd<Vec<ffmpeg_installer::FfmpegMirror>> {
+        Ok(ffmpeg_installer::mirrors(None))
+    }
+    #[tauri::command]
+    async fn probe_ffmpeg_mirrors(
+        custom_url: Option<String>,
+    ) -> Cmd<Vec<ffmpeg_installer::MirrorProbeResult>> {
+        Ok(ffmpeg_installer::probe_mirrors(custom_url.as_deref()).await)
+    }
+    #[tauri::command]
+    async fn install_ffmpeg_from_mirror(
+        app: AppHandle,
+        state: State<'_, AppState>,
+        url: String,
+    ) -> Cmd<ToolStatus> {
+        idle(&state)?;
+        ffmpeg_installer::install(&url, &state.store.data_dir(), move |p| {
+            let _ = app.emit("ffmpeg-install-progress", p);
         })
-        .collect();
-    let trimmed = cleaned.trim_matches('_');
-    if trimmed.is_empty() {
-        "video".to_string()
-    } else {
-        trimmed.chars().take(48).collect()
-    }
-}
-
-fn make_progress_emitter(app: AppHandle) -> impl Fn(PipelineProgressEvent) + Send + Sync + Clone + 'static {
-    move |ev: PipelineProgressEvent| {
-        let _ = app.emit("pipeline-progress", ev);
-    }
-}
-
-#[tauri::command]
-async fn get_tool_status(state: State<'_, AppState>) -> Result<ToolStatus, String> {
-    let settings = state.store.load_settings();
-    let ffmpeg_path = resolve_binary(&settings.ffmpeg_path, "ffmpeg");
-    let ffprobe_path = resolve_binary(&settings.ffprobe_path, "ffprobe");
-    let ffmpeg_found = Path::new(&ffmpeg_path).exists() || which::which(&ffmpeg_path).is_ok();
-    let ffprobe_found = Path::new(&ffprobe_path).exists() || which::which(&ffprobe_path).is_ok();
-
-    Ok(ToolStatus {
-        ffmpeg_version: String::new(), ffprobe_version: String::new(), data_dir: String::new(),
-        ffmpeg_found,
-        ffmpeg_path,
-        ffprobe_found,
-        ffprobe_path,
-        workspace_dir: settings.workspace_dir,
-    })
-}
-
-#[tauri::command]
-async fn get_settings(state: State<'_, AppState>) -> Result<AppSettings, String> {
-    Ok(state.store.load_settings())
-}
-
-#[tauri::command]
-async fn save_settings(state: State<'_, AppState>, settings: AppSettings) -> Result<AppSettings, String> {
-    let mut s = settings;
-    if s.workspace_dir.trim().is_empty() {
-        s.workspace_dir = state
-            .store
-            .default_workspace_dir()
-            .to_string_lossy()
-            .to_string();
-    }
-    state
-        .store
-        .save_settings(&s)
-        .map_err(|e| format!("保存设置失败: {}", e))?;
-    Ok(s)
-}
-
-#[tauri::command]
-async fn get_prompt_presets() -> Result<Vec<PromptPreset>, String> {
-    Ok(default_prompt_presets())
-}
-
-#[tauri::command]
-async fn test_model_connection(endpoint: ModelEndpoint) -> Result<String, String> {
-    test_model_endpoint(&endpoint)
         .await
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn import_videos(
-    state: State<'_, AppState>,
-    paths: Vec<String>,
-    recursive: bool,
-) -> Result<Vec<VideoRecord>, String> {
-    let settings = state.store.load_settings();
-    let ffprobe_bin = resolve_binary(&settings.ffprobe_path, "ffprobe");
-    let workspace_dir = PathBuf::from(&settings.workspace_dir);
-    let _ = fs::create_dir_all(&workspace_dir);
-
-    let mut video_files: Vec<PathBuf> = Vec::new();
-    for raw_p in paths {
-        let p = PathBuf::from(raw_p);
-        if p.is_file() {
-            if is_video_file(&p) {
-                video_files.push(p);
-            }
-        } else if p.is_dir() {
-            let walker = if recursive {
-                WalkDir::new(&p)
-            } else {
-                WalkDir::new(&p).max_depth(1)
-            };
-            for entry in walker.into_iter().flatten() {
-                let ep = entry.path();
-                if is_video_file(ep) {
-                    video_files.push(ep.to_path_buf());
-                }
-            }
-        }
+        .map_err(error)?;
+        get_tool_status(state)
     }
-
-    video_files.sort();
-    video_files.dedup();
-
-    let mut imported = Vec::new();
-    for vf in video_files {
-        let abs_path = fs::canonicalize(&vf).unwrap_or(vf.clone());
-        let path_str = abs_path
-            .to_string_lossy()
-            .trim_start_matches(r"\\?\")
-            .to_string();
-
-        if let Ok(Some(existing)) = state.store.get_video_by_path(&path_str) {
-            imported.push(existing);
-            continue;
-        }
-
-        let filename = Path::new(&path_str)
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| "video.mp4".to_string());
-        let stem = Path::new(&path_str)
-            .file_stem()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| "video".to_string());
-
-        let id = Uuid::new_v4().to_string();
-        let short_id = &id[..8];
-        let out_dir = workspace_dir.join(format!("{}_{}", sanitize_dir_name(&stem), short_id));
-
-        let meta = probe_video(Path::new(&path_str), &ffprobe_bin).ok();
-        let now = Utc::now().to_rfc3339();
-
-        let rec = VideoRecord {
-            project_id: "default".into(), source_folder: String::new(), edge_hash: String::new(),
-            cover_path: String::new(), starred: false, manual_tags: Vec::new(), exported_clips: Vec::new(),
-            id,
-            file_path: path_str,
-            filename,
-            output_dir: out_dir.to_string_lossy().to_string(),
-            status: "idle".to_string(),
-            error_message: None,
-            meta,
-            extraction: None,
-            overview: None,
-            detail_results: Vec::new(),
-            enriched: None,
-            created_at: now.clone(),
-            updated_at: now,
-        };
-
+    #[tauri::command]
+    fn get_storage_stats(state: State<AppState>) -> Cmd<StorageStats> {
+        state.store.get_storage_stats().map_err(error)
+    }
+    #[tauri::command]
+    async fn change_data_dir(
+        state: State<'_, AppState>,
+        new_dir: String,
+        migrate: bool,
+    ) -> Cmd<ToolStatus> {
+        idle(&state)?;
+        let store = state.store.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            store.change_data_dir(Path::new(&new_dir), migrate)
+        })
+        .await
+        .map_err(error)?
+        .map_err(error)?;
+        get_tool_status(state)
+    }
+    #[tauri::command]
+    fn cleanup_intermediate_frames(
+        state: State<AppState>,
+        project_id: Option<String>,
+    ) -> Cmd<CleanupResult> {
+        idle(&state)?;
         state
             .store
-            .upsert_video(&rec)
-            .map_err(|e| format!("写入视频记录失败: {}", e))?;
-        imported.push(rec);
+            .cleanup_intermediate_frames(project_id.as_deref())
+            .map_err(error)
     }
-
-    Ok(imported)
-}
-
-#[tauri::command]
-async fn list_videos(
-    state: State<'_, AppState>,
-    query: Option<String>,
-    tag: Option<String>,
-) -> Result<Vec<VideoRecord>, String> {
-    state
-        .store
-        .list_videos(query.as_deref(), tag.as_deref())
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn get_video(
-    state: State<'_, AppState>,
-    video_id: String,
-) -> Result<Option<VideoRecord>, String> {
-    state
-        .store
-        .get_video(&video_id)
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn delete_video(
-    state: State<'_, AppState>,
-    video_id: String,
-    delete_artifacts: bool,
-) -> Result<(), String> {
-    state
-        .store
-        .delete_video(&video_id, delete_artifacts)
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn update_detail_segments(
-    state: State<'_, AppState>,
-    video_id: String,
-    segments: Vec<DetailSegment>,
-) -> Result<VideoRecord, String> {
-    let mut rec = state
-        .store
-        .get_video(&video_id)
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| "未找到该视频记录".to_string())?;
-
-    let ov = rec
-        .overview
-        .as_mut()
-        .ok_or_else(|| "请先完成总览阶段后再编辑细节片段".to_string())?;
-    ov.detail_segments = segments;
-    rec.updated_at = Utc::now().to_rfc3339();
-    state
-        .store
-        .upsert_video(&rec)
-        .map_err(|e| e.to_string())?;
-    Ok(rec)
-}
-
-#[tauri::command]
-async fn run_extract_stage(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    video_id: String,
-) -> Result<VideoRecord, String> {
-    let settings = state.store.load_settings();
-    let emitter = make_progress_emitter(app);
-    run_stage_extract(&state.store, &settings, &video_id, emitter)
-        .await
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn run_overview_stage(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    video_id: String,
-) -> Result<VideoRecord, String> {
-    let settings = state.store.load_settings();
-    let emitter = make_progress_emitter(app);
-    run_stage_overview(&state.store, &settings, &video_id, emitter)
-        .await
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn run_detail_stage(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    video_id: String,
-) -> Result<VideoRecord, String> {
-    let settings = state.store.load_settings();
-    let emitter = make_progress_emitter(app);
-    run_stage_detail_and_enrich(&state.store, &settings, &video_id, emitter)
-        .await
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn run_full_workflow(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    video_id: String,
-) -> Result<VideoRecord, String> {
-    let settings = state.store.load_settings();
-    let emitter = make_progress_emitter(app);
-    run_full_pipeline(&state.store, &settings, &video_id, emitter)
-        .await
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn run_batch_workflow(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    video_ids: Vec<String>,
-) -> Result<Vec<String>, String> {
-    let settings = state.store.load_settings();
-    let emitter = make_progress_emitter(app);
-    let mut completed = Vec::new();
-    for vid in video_ids {
-        if run_full_pipeline(&state.store, &settings, &vid, emitter.clone())
+    #[tauri::command]
+    async fn export_data_backup(state: State<'_, AppState>, dest_zip_path: String) -> Cmd<String> {
+        idle(&state)?;
+        let store = state.store.clone();
+        let dest = dest_zip_path.clone();
+        tauri::async_runtime::spawn_blocking(move || store.export_data_backup(Path::new(&dest)))
             .await
-            .is_ok()
-        {
-            completed.push(vid);
-        }
+            .map_err(error)?
+            .map_err(error)?;
+        Ok(dest_zip_path)
     }
-    Ok(completed)
-}
 
-#[tauri::command]
-async fn get_markdown_report(
-    state: State<'_, AppState>,
-    video_id: String,
-) -> Result<String, String> {
-    let rec = state
-        .store
-        .get_video(&video_id)
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| "未找到该视频记录".to_string())?;
-    Ok(render_markdown_report(&rec))
-}
+    #[tauri::command]
+    fn list_providers(state: State<AppState>) -> Cmd<Vec<ProviderConfig>> {
+        state.store.list_providers().map_err(error)
+    }
+    #[tauri::command]
+    fn upsert_provider(state: State<AppState>, provider: ProviderConfig) -> Cmd<ProviderConfig> {
+        state.store.upsert_provider(&provider).map_err(error)
+    }
+    #[tauri::command]
+    fn delete_provider(state: State<AppState>, provider_id: String) -> Cmd<()> {
+        state.store.delete_provider(&provider_id).map_err(error)
+    }
+    #[tauri::command]
+    async fn fetch_provider_models(provider: ProviderConfig) -> Cmd<Vec<String>> {
+        vision_client::fetch_provider_models(&provider)
+            .await
+            .map_err(error)
+    }
+    #[tauri::command]
+    async fn test_provider_connection(
+        provider: ProviderConfig,
+        model: Option<String>,
+    ) -> Cmd<vision_client::ConnectionTestResult> {
+        vision_client::test_provider_connection(&provider, model.as_deref())
+            .await
+            .map_err(error)
+    }
+    #[tauri::command]
+    async fn test_model_connection(endpoint: ModelEndpoint) -> Cmd<String> {
+        vision_client::test_model_endpoint(&endpoint)
+            .await
+            .map_err(error)
+    }
 
-#[tauri::command]
-async fn export_markdown_report(
-    state: State<'_, AppState>,
-    video_id: String,
-    dest_path: String,
-) -> Result<String, String> {
-    let rec = state
-        .store
-        .get_video(&video_id)
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| "未找到该视频记录".to_string())?;
-    let md = render_markdown_report(&rec);
-    fs::write(&dest_path, &md).map_err(|e| format!("写入文件失败: {}", e))?;
-    Ok(dest_path)
-}
-
-#[cfg_attr(mobile, tauri::mobile_entry_point)]
-pub fn run() {
-    tauri::Builder::default()
-        .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_opener::init())
-        .setup(|app| {
-            let data_dir = app
-                .path()
-                .app_data_dir()
-                .unwrap_or_else(|_| PathBuf::from(".videoscan_data"));
-            let store = AppStore::open(&data_dir).expect("无法初始化 VideoScan 本地数据库");
-            app.manage(AppState {
-                store: Arc::new(store),
-            });
-            Ok(())
+    #[tauri::command]
+    fn list_projects(state: State<AppState>) -> Cmd<Vec<ProjectSummary>> {
+        state.store.list_projects().map_err(error)
+    }
+    #[tauri::command]
+    fn upsert_project(state: State<AppState>, project: ProjectInput) -> Cmd<ProjectRecord> {
+        state.store.upsert_project(&project).map_err(error)
+    }
+    #[tauri::command]
+    fn delete_project(
+        state: State<AppState>,
+        project_id: String,
+        move_videos_to: Option<String>,
+    ) -> Cmd<()> {
+        idle(&state)?;
+        state
+            .store
+            .delete_project(&project_id, move_videos_to.as_deref())
+            .map_err(error)
+    }
+    fn import_with_metadata(
+        store: &AppStore,
+        paths: &[String],
+        project_id: &str,
+        recursive: bool,
+    ) -> Result<ImportResult> {
+        let mut result = store.import_videos(paths, project_id, recursive)?;
+        let settings = store.load_settings();
+        if let Some((probe, _)) =
+            ffmpeg_installer::discover(&settings.ffprobe_path, &store.data_dir(), "ffprobe")
+        {
+            for record in &mut result.imported {
+                record.meta = frame_picker::probe_video(
+                    Path::new(&record.file_path),
+                    &probe.to_string_lossy(),
+                )
+                .ok();
+                store.upsert_video(record)?;
+            }
+        }
+        Ok(result)
+    }
+    #[tauri::command]
+    async fn import_videos(
+        state: State<'_, AppState>,
+        paths: Vec<String>,
+        project_id: String,
+        recursive: bool,
+    ) -> Cmd<ImportResult> {
+        let store = state.store.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            import_with_metadata(&store, &paths, &project_id, recursive)
         })
-        .invoke_handler(tauri::generate_handler![
-            get_tool_status,
-            get_settings,
-            save_settings,
-            get_prompt_presets,
-            test_model_connection,
-            import_videos,
-            list_videos,
-            get_video,
-            delete_video,
-            update_detail_segments,
-            run_extract_stage,
-            run_overview_stage,
-            run_detail_stage,
-            run_full_workflow,
-            run_batch_workflow,
-            get_markdown_report,
-            export_markdown_report,
-        ])
-        .run(tauri::generate_context!())
-        .expect("error while running VideoScan");
+        .await
+        .map_err(error)?
+        .map_err(error)
+    }
+    #[tauri::command]
+    async fn sync_project_folders(
+        state: State<'_, AppState>,
+        project_id: String,
+    ) -> Cmd<ImportResult> {
+        let store = state.store.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            let p = store
+                .get_project(&project_id)?
+                .ok_or_else(|| anyhow!("项目不存在"))?;
+            import_with_metadata(&store, &p.linked_folders, &project_id, true)
+        })
+        .await
+        .map_err(error)?
+        .map_err(error)
+    }
+    #[tauri::command]
+    fn list_videos(state: State<AppState>, filter: VideoListFilter) -> Cmd<Vec<VideoRecord>> {
+        state.store.list_videos_filtered(&filter).map_err(error)
+    }
+    #[tauri::command]
+    fn get_video(state: State<AppState>, video_id: String) -> Cmd<Option<VideoRecord>> {
+        state.store.get_video(&video_id).map_err(error)
+    }
+    #[tauri::command]
+    fn move_videos_to_project(
+        state: State<AppState>,
+        video_ids: Vec<String>,
+        project_id: String,
+    ) -> Cmd<()> {
+        idle(&state)?;
+        state
+            .store
+            .move_videos_to_project(&video_ids, &project_id)
+            .map_err(error)
+    }
+    #[tauri::command]
+    fn toggle_video_star(
+        state: State<AppState>,
+        video_id: String,
+        starred: bool,
+    ) -> Cmd<VideoRecord> {
+        let mut r = video(&state.store, &video_id).map_err(error)?;
+        r.starred = starred;
+        update(&state.store, r)
+    }
+    #[tauri::command]
+    fn set_video_cover(
+        state: State<AppState>,
+        video_id: String,
+        frame_path: String,
+    ) -> Cmd<VideoRecord> {
+        state
+            .store
+            .set_video_cover(&video_id, &frame_path)
+            .map_err(error)
+    }
+    #[tauri::command]
+    fn update_video_summary(
+        state: State<AppState>,
+        video_id: String,
+        title: String,
+        enriched_summary: String,
+    ) -> Cmd<VideoRecord> {
+        let mut r = video(&state.store, &video_id).map_err(error)?;
+        if let Some(o) = r.overview.as_mut() {
+            o.title = title;
+        }
+        if let Some(e) = r.enriched.as_mut() {
+            e.enriched_summary = enriched_summary;
+        } else if let Some(o) = r.overview.as_mut() {
+            o.overall_summary = enriched_summary;
+        }
+        update(&state.store, r)
+    }
+    #[tauri::command]
+    fn delete_video(state: State<AppState>, video_id: String, delete_artifacts: bool) -> Cmd<()> {
+        idle(&state)?;
+        state
+            .store
+            .delete_video(&video_id, delete_artifacts)
+            .map_err(error)
+    }
+    #[tauri::command]
+    fn global_search(
+        state: State<AppState>,
+        query: String,
+        scope: String,
+    ) -> Cmd<GlobalSearchResult> {
+        state.store.global_search(&query, &scope).map_err(error)
+    }
+
+    #[tauri::command]
+    fn list_tags_summary(
+        state: State<AppState>,
+        project_id: Option<String>,
+        folder: Option<String>,
+    ) -> Cmd<Vec<TagStat>> {
+        state
+            .store
+            .list_tags_summary(project_id.as_deref(), folder.as_deref())
+            .map_err(error)
+    }
+    #[tauri::command]
+    fn filter_videos_by_tags(
+        state: State<AppState>,
+        tags: Vec<String>,
+        match_mode: String,
+        project_id: Option<String>,
+        folder: Option<String>,
+    ) -> Cmd<Vec<VideoRecord>> {
+        state
+            .store
+            .list_videos_filtered(&VideoListFilter {
+                tags,
+                match_mode,
+                project_id,
+                folder,
+                ..Default::default()
+            })
+            .map_err(error)
+    }
+    #[tauri::command]
+    fn update_video_tags(
+        state: State<AppState>,
+        video_id: String,
+        tags: Vec<String>,
+    ) -> Cmd<VideoRecord> {
+        state
+            .store
+            .update_video_tags(&video_id, &tags)
+            .map_err(error)
+    }
+    #[tauri::command]
+    fn merge_tags(
+        state: State<AppState>,
+        source_tags: Vec<String>,
+        target_tag: String,
+    ) -> Cmd<usize> {
+        state
+            .store
+            .merge_tags(&source_tags, &target_tag)
+            .map_err(error)
+    }
+    #[tauri::command]
+    fn rename_tag(state: State<AppState>, old_tag: String, new_tag: String) -> Cmd<usize> {
+        state.store.rename_tag(&old_tag, &new_tag).map_err(error)
+    }
+    #[tauri::command]
+    fn delete_tag(state: State<AppState>, target: String) -> Cmd<usize> {
+        state.store.delete_tag(&target).map_err(error)
+    }
+
+    #[tauri::command]
+    fn enqueue_tasks(
+        state: State<AppState>,
+        video_ids: Vec<String>,
+        task_kind: String,
+    ) -> Cmd<Vec<QueueTask>> {
+        state.queue.enqueue(&video_ids, &task_kind).map_err(error)
+    }
+    #[tauri::command]
+    fn list_queue_tasks(state: State<AppState>) -> Cmd<QueueSnapshot> {
+        state.queue.snapshot().map_err(error)
+    }
+    #[tauri::command]
+    fn reorder_queue_task(
+        state: State<AppState>,
+        task_id: String,
+        direction: String,
+    ) -> Cmd<Vec<QueueTask>> {
+        state.queue.reorder(&task_id, &direction).map_err(error)
+    }
+    #[tauri::command]
+    fn pause_queue_task(state: State<AppState>, task_id: String) -> Cmd<QueueTask> {
+        state.queue.control(&task_id, "pause").map_err(error)
+    }
+    #[tauri::command]
+    fn resume_queue_task(state: State<AppState>, task_id: String) -> Cmd<QueueTask> {
+        state.queue.control(&task_id, "resume").map_err(error)
+    }
+    #[tauri::command]
+    fn cancel_queue_task(state: State<AppState>, task_id: String) -> Cmd<QueueTask> {
+        state.queue.control(&task_id, "cancel").map_err(error)
+    }
+    #[tauri::command]
+    fn retry_queue_task(state: State<AppState>, task_id: String) -> Cmd<QueueTask> {
+        state.queue.control(&task_id, "retry").map_err(error)
+    }
+    #[tauri::command]
+    fn clear_completed_tasks(state: State<AppState>) -> Cmd<usize> {
+        let count = state.store.clear_completed_tasks().map_err(error)?;
+        state.queue.broadcast();
+        Ok(count)
+    }
+
+    #[tauri::command]
+    fn update_detail_segments(
+        state: State<AppState>,
+        video_id: String,
+        segments: Vec<DetailSegment>,
+    ) -> Cmd<VideoRecord> {
+        let mut r = video(&state.store, &video_id).map_err(error)?;
+        let duration = r.meta.as_ref().map(|m| m.duration).unwrap_or(f64::MAX);
+        for s in &segments {
+            if !s.start_sec.is_finite()
+                || !s.end_sec.is_finite()
+                || s.start_sec < 0.0
+                || s.end_sec <= s.start_sec
+                || s.end_sec > duration
+            {
+                return Err("细节片段起止区间超出视频范围".into());
+            }
+        }
+        let overview = r.overview.as_mut().ok_or("请先完成总览分析")?;
+        overview.detail_segments = segments;
+        // Only changed or explicitly selected segments are reanalyzed; unchanged results remain reusable.
+        r.detail_results.retain(|d| {
+            overview.detail_segments.iter().any(|s| {
+                s.id == d.segment_id
+                    && s.start_sec == d.start_sec
+                    && s.end_sec == d.end_sec
+                    && s.label == d.label
+                    && s.reason == d.reason
+            })
+        });
+        update(&state.store, r)
+    }
+    #[tauri::command]
+    async fn export_video_clip(
+        state: State<'_, AppState>,
+        video_id: String,
+        start_sec: f64,
+        end_sec: f64,
+        label: String,
+    ) -> Cmd<ExportedClip> {
+        let mut r = video(&state.store, &video_id).map_err(error)?;
+        if r.meta.as_ref().is_some_and(|m| end_sec > m.duration + 0.1) {
+            return Err("剪出终点超出视频时长".into());
+        }
+        let settings = state.store.load_settings();
+        let ffmpeg =
+            ffmpeg_installer::discover(&settings.ffmpeg_path, &state.store.data_dir(), "ffmpeg")
+                .ok_or("未找到 FFmpeg")?
+                .0;
+        let source = r.file_path.clone();
+        let out = r.output_dir.clone();
+        let clip = tauri::async_runtime::spawn_blocking(move || {
+            clip_exporter::export_clip(
+                &ffmpeg.to_string_lossy(),
+                Path::new(&source),
+                Path::new(&out),
+                start_sec,
+                end_sec,
+                &label,
+            )
+        })
+        .await
+        .map_err(error)?
+        .map_err(error)?;
+        r.exported_clips.push(clip.clone());
+        update(&state.store, r)?;
+        Ok(clip)
+    }
+    #[tauri::command]
+    async fn ask_video(
+        state: State<'_, AppState>,
+        video_id: String,
+        question: String,
+    ) -> Cmd<ChatMessage> {
+        ask_video::ask(
+            &state.store,
+            &state.store.load_settings(),
+            &video_id,
+            &question,
+        )
+        .await
+        .map_err(error)
+    }
+    #[tauri::command]
+    fn list_video_chats(state: State<AppState>, video_id: String) -> Cmd<Vec<ChatMessage>> {
+        state.store.list_video_chats(&video_id).map_err(error)
+    }
+    #[tauri::command]
+    fn clear_video_chats(state: State<AppState>, video_id: String) -> Cmd<()> {
+        state.store.clear_video_chats(&video_id).map_err(error)
+    }
+    #[tauri::command]
+    fn get_prompt_presets(state: State<AppState>) -> Cmd<Vec<PromptPreset>> {
+        state.store.get_prompt_presets().map_err(error)
+    }
+    #[tauri::command]
+    fn save_custom_preset(state: State<AppState>, preset: PromptPreset) -> Cmd<Vec<PromptPreset>> {
+        state.store.save_custom_preset(&preset).map_err(error)?;
+        get_prompt_presets(state)
+    }
+    #[tauri::command]
+    fn delete_custom_preset(state: State<AppState>, preset_id: String) -> Cmd<Vec<PromptPreset>> {
+        state
+            .store
+            .delete_custom_preset(&preset_id)
+            .map_err(error)?;
+        get_prompt_presets(state)
+    }
+    #[tauri::command]
+    fn get_markdown_report(state: State<AppState>, video_id: String) -> Cmd<String> {
+        Ok(render_markdown_report(
+            &video(&state.store, &video_id).map_err(error)?,
+        ))
+    }
+    #[tauri::command]
+    fn export_markdown_report(
+        state: State<AppState>,
+        video_id: String,
+        dest_path: String,
+    ) -> Cmd<String> {
+        fs::write(&dest_path, get_markdown_report(state, video_id)?).map_err(error)?;
+        Ok(dest_path)
+    }
+
+    #[cfg_attr(mobile, tauri::mobile_entry_point)]
+    pub fn run() {
+        tauri::Builder::default()
+            .plugin(tauri_plugin_dialog::init())
+            .plugin(tauri_plugin_opener::init())
+            .setup(|app| {
+                let root = std::env::var_os("VIDEOSCAN_APP_DATA_DIR")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| {
+                        app.path()
+                            .app_data_dir()
+                            .unwrap_or_else(|_| PathBuf::from(".videoscan_data"))
+                    });
+                let store = Arc::new(AppStore::from_bootstrap(&root)?);
+                let queue = QueueManager::new(store.clone())?;
+                app.manage(AppState {
+                    store,
+                    queue: queue.clone(),
+                });
+                use tauri::{
+                    menu::{Menu, MenuItem},
+                    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+                };
+                let show = MenuItem::with_id(app, "show", "打开 VideoScan", true, None::<&str>)?;
+                let quit = MenuItem::with_id(app, "quit", "退出 VideoScan", true, None::<&str>)?;
+                let menu = Menu::with_items(app, &[&show, &quit])?;
+                let mut tray = TrayIconBuilder::new()
+                    .tooltip("VideoScan v1.0")
+                    .menu(&menu)
+                    .show_menu_on_left_click(false)
+                    .on_menu_event(|app, event| match event.id.as_ref() {
+                        "show" => {
+                            if let Some(w) = app.get_webview_window("main") {
+                                let _ = w.show();
+                                let _ = w.set_focus();
+                            }
+                        }
+                        "quit" => app.exit(0),
+                        _ => {}
+                    })
+                    .on_tray_icon_event(|tray, event| {
+                        if matches!(
+                            event,
+                            TrayIconEvent::Click {
+                                button: MouseButton::Left,
+                                button_state: MouseButtonState::Up,
+                                ..
+                            }
+                        ) {
+                            if let Some(w) = tray.app_handle().get_webview_window("main") {
+                                let _ = w.show();
+                                let _ = w.set_focus();
+                            }
+                        }
+                    });
+                if let Some(icon) = app.default_window_icon() {
+                    tray = tray.icon(icon.clone());
+                }
+                tray.build(app)?;
+                queue.start(app.handle().clone());
+                Ok(())
+            })
+            .on_window_event(|window, event| {
+                if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                    if window
+                        .state::<AppState>()
+                        .store
+                        .load_settings()
+                        .appearance
+                        .close_behavior
+                        == "tray"
+                    {
+                        api.prevent_close();
+                        let _ = window.hide();
+                    }
+                }
+            })
+            .invoke_handler(tauri::generate_handler![
+                get_tool_status,
+                get_settings,
+                save_settings,
+                get_ffmpeg_mirrors,
+                probe_ffmpeg_mirrors,
+                install_ffmpeg_from_mirror,
+                get_storage_stats,
+                change_data_dir,
+                cleanup_intermediate_frames,
+                export_data_backup,
+                list_providers,
+                upsert_provider,
+                delete_provider,
+                test_provider_connection,
+                fetch_provider_models,
+                test_model_connection,
+                list_projects,
+                upsert_project,
+                delete_project,
+                import_videos,
+                sync_project_folders,
+                list_videos,
+                get_video,
+                move_videos_to_project,
+                toggle_video_star,
+                set_video_cover,
+                update_video_summary,
+                delete_video,
+                global_search,
+                list_tags_summary,
+                filter_videos_by_tags,
+                update_video_tags,
+                merge_tags,
+                rename_tag,
+                delete_tag,
+                enqueue_tasks,
+                list_queue_tasks,
+                reorder_queue_task,
+                pause_queue_task,
+                resume_queue_task,
+                cancel_queue_task,
+                retry_queue_task,
+                clear_completed_tasks,
+                update_detail_segments,
+                export_video_clip,
+                ask_video,
+                list_video_chats,
+                clear_video_chats,
+                get_prompt_presets,
+                save_custom_preset,
+                delete_custom_preset,
+                get_markdown_report,
+                export_markdown_report
+            ])
+            .run(tauri::generate_context!())
+            .expect("无法启动 VideoScan");
+    }
 }
+
+#[cfg(not(test))]
+pub use desktop::run;
