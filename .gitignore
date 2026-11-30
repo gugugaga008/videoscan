@@ -17,6 +17,7 @@ src-tauri/gen/
 *.db-shm
 .videoscan_data/
 frame_picks/
+_tmp/
 
 # OS & Editor files
 .DS_Store

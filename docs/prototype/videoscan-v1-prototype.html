@@ -1,0 +1,2102 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>VideoScan v1.0 · 产品高保真交互原型 (Rev.2)</title>
+<style>
+  :root, [data-theme="dark"] {
+    --bg-app: #0a0d14;
+    --bg-titlebar: #080b11;
+    --bg-rail: #0d111a;
+    --bg-panel: #111622;
+    --bg-card: #161d2d;
+    --bg-elev: #1d263b;
+    --bg-input: #0d121d;
+    --bg-hover: rgba(255,255,255,0.048);
+    --border: #222d42;
+    --border-strong: #324262;
+    --text: #eaf0fa;
+    --text-muted: #94a3b8;
+    --text-dim: #64748b;
+    --accent: #38bdf8;
+    --accent-2: #818cf8;
+    --accent-soft: rgba(56,189,248,0.14);
+    --amber: #f59e0b;
+    --amber-soft: rgba(245,158,11,0.16);
+    --emerald: #10b981;
+    --emerald-soft: rgba(16,185,129,0.15);
+    --rose: #f43f5e;
+    --rose-soft: rgba(244,63,94,0.15);
+    --violet: #a78bfa;
+    --violet-soft: rgba(167,139,250,0.16);
+    --shadow: 0 12px 32px rgba(0,0,0,0.45);
+  }
+
+  [data-theme="light"] {
+    --bg-app: #f3f6fb;
+    --bg-titlebar: #e5ecf6;
+    --bg-rail: #edf2f9;
+    --bg-panel: #ffffff;
+    --bg-card: #ffffff;
+    --bg-elev: #f1f5fb;
+    --bg-input: #f8fafd;
+    --bg-hover: rgba(15,23,42,0.045);
+    --border: #dfe6f1;
+    --border-strong: #c4d0e4;
+    --text: #0f172a;
+    --text-muted: #475569;
+    --text-dim: #7c8ca3;
+    --accent: #0284c7;
+    --accent-2: #4f46e5;
+    --accent-soft: rgba(2,132,199,0.11);
+    --amber: #d97706;
+    --amber-soft: rgba(217,119,6,0.12);
+    --emerald: #059669;
+    --emerald-soft: rgba(5,150,105,0.12);
+    --rose: #e11d48;
+    --rose-soft: rgba(225,29,72,0.11);
+    --violet: #7c3aed;
+    --violet-soft: rgba(124,58,237,0.11);
+    --shadow: 0 10px 28px rgba(15,23,42,0.09);
+  }
+
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0; width: 100%; height: 100%;
+    background: var(--bg-app); color: var(--text);
+    font-family: "Inter", "Microsoft YaHei UI", "PingFang SC", system-ui, sans-serif;
+    font-size: 13.5px; line-height: 1.5; overflow: hidden;
+    -webkit-font-smoothing: antialiased;
+  }
+  .mono { font-family: "JetBrains Mono", "Cascadia Code", Consolas, monospace; font-variant-numeric: tabular-nums; }
+  ::-webkit-scrollbar { width: 6px; height: 6px; }
+  ::-webkit-scrollbar-thumb { background: var(--border-strong); border-radius: 99px; }
+
+  /* Desktop Window Shell */
+  .window-shell { display: flex; flex-direction: column; height: 100vh; width: 100vw; }
+
+  /* True Desktop Titlebar */
+  .titlebar {
+    height: 46px; background: var(--bg-titlebar); border-bottom: 1px solid var(--border);
+    display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; padding: 0 0 0 14px;
+    flex-shrink: 0; user-select: none; gap: 12px;
+  }
+  .titlebar-left { display: flex; align-items: center; gap: 8px; min-width: 0; }
+  .titlebar-center {
+    display: flex; align-items: center; justify-content: center; gap: 10px;
+  }
+  .titlebar-right { display: flex; align-items: center; justify-content: flex-end; gap: 8px; height: 100%; }
+
+  .brand-lockup { display: flex; align-items: center; gap: 7px; font-weight: 700; font-size: 13.5px; letter-spacing: 0.2px; flex-shrink: 0; }
+  /* Compact subtle version tag */
+  .version-pill {
+    font-size: 9.5px; line-height: 1; padding: 2px 5px; border-radius: 4px;
+    background: var(--bg-elev); color: var(--text-dim); border: 1px solid var(--border);
+    font-weight: 600; letter-spacing: 0.2px;
+  }
+  .breadcrumb {
+    display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--text-dim);
+    margin-left: 6px; padding-left: 10px; border-left: 1px solid var(--border);
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .breadcrumb strong { color: var(--text); font-weight: 600; }
+
+  /* Centered Prominent Window Title + Spotlight Search Bar */
+  .window-title-chip {
+    font-size: 12px; color: var(--text-muted); font-weight: 600; letter-spacing: 0.2px;
+    display: flex; align-items: center; gap: 6px; white-space: nowrap;
+  }
+  .spotlight-trigger {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    width: 440px; max-width: 38vw; height: 32px; padding: 0 12px 0 14px;
+    border-radius: 9px; background: var(--bg-card);
+    border: 1px solid var(--border-strong);
+    color: var(--text-muted); font-size: 12.5px; cursor: pointer;
+    box-shadow: inset 0 1px 0 rgba(255,255,255,0.04), 0 2px 8px rgba(0,0,0,0.16);
+    transition: all 0.16s;
+  }
+  .spotlight-trigger:hover {
+    border-color: var(--accent); color: var(--text);
+    box-shadow: 0 0 0 2px var(--accent-soft);
+  }
+  .spotlight-trigger-left { display: flex; align-items: center; gap: 8px; min-width: 0; overflow: hidden; }
+  .spotlight-trigger-left span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .kbd {
+    font-size: 11px; padding: 2px 7px; border-radius: 5px; line-height: 1.2;
+    background: var(--bg-input); border: 1px solid var(--border-strong); color: var(--text-muted);
+    font-family: monospace; white-space: nowrap; flex-shrink: 0;
+  }
+
+  /* Native-style Desktop Window Controls */
+  .win-controls { display: flex; align-items: stretch; height: 100%; margin-left: 4px; border-left: 1px solid var(--border); }
+  .win-btn {
+    width: 42px; height: 100%; border: none; background: transparent; color: var(--text-muted);
+    font-size: 13px; cursor: pointer; display: flex; align-items: center; justify-content: center;
+    transition: background 0.12s, color 0.12s;
+  }
+  .win-btn:hover { background: var(--bg-hover); color: var(--text); }
+  .win-btn.close:hover { background: #e11d48; color: #fff; }
+
+  .live-pill {
+    display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 99px;
+    background: var(--violet-soft); color: var(--violet); border: 1px solid rgba(167,139,250,0.3);
+    font-size: 11.5px; font-weight: 600; cursor: pointer; white-space: nowrap;
+  }
+  .pulse-dot {
+    width: 7px; height: 7px; border-radius: 50%; background: var(--violet);
+    animation: pulseRing 1.6s infinite;
+  }
+  @keyframes pulseRing {
+    0% { box-shadow: 0 0 0 0 rgba(167,139,250,0.7); }
+    70% { box-shadow: 0 0 0 7px rgba(167,139,250,0); }
+    100% { box-shadow: 0 0 0 0 rgba(167,139,250,0); }
+  }
+
+  /* Body Grid */
+  .body-shell { display: flex; flex: 1; min-height: 0; }
+
+  /* Icon Rail */
+  .icon-rail {
+    width: 68px; background: var(--bg-rail); border-right: 1px solid var(--border);
+    display: flex; flex-direction: column; align-items: center; padding: 12px 6px; gap: 6px;
+    flex-shrink: 0;
+  }
+  .rail-item {
+    width: 54px; padding: 8px 4px; border-radius: 10px; border: 1px solid transparent;
+    background: transparent; color: var(--text-muted); cursor: pointer;
+    display: flex; flex-direction: column; align-items: center; gap: 4px;
+    font-size: 10.5px; font-weight: 500; position: relative; transition: all 0.15s;
+  }
+  .rail-item:hover { background: var(--bg-hover); color: var(--text); }
+  .rail-item.active {
+    background: var(--accent-soft); color: var(--accent);
+    border-color: rgba(56,189,248,0.3); font-weight: 600;
+  }
+  .rail-badge {
+    position: absolute; top: 4px; right: 6px; min-width: 16px; height: 16px; padding: 0 4px;
+    border-radius: 99px; background: var(--violet); color: #fff; font-size: 10px;
+    display: flex; align-items: center; justify-content: center; font-weight: 700;
+  }
+  .rail-spacer { flex: 1; }
+
+  /* Secondary Sidebar */
+  .sub-sidebar {
+    width: 244px; background: var(--bg-panel); border-right: 1px solid var(--border);
+    display: flex; flex-direction: column; flex-shrink: 0; overflow-y: auto; padding: 12px 10px;
+  }
+  .sub-section-title {
+    font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.6px;
+    color: var(--text-dim); padding: 10px 8px 6px; display: flex; align-items: center; justify-content: space-between;
+  }
+  .tree-item {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 7px 10px; border-radius: 8px; cursor: pointer; color: var(--text-muted);
+    font-size: 13px; transition: all 0.12s; margin-bottom: 2px;
+  }
+  .tree-item:hover { background: var(--bg-hover); color: var(--text); }
+  .tree-item.active { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+  .tree-left { display: flex; align-items: center; gap: 8px; min-width: 0; }
+  .tree-left span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; }
+  .count-pill { font-size: 11px; color: var(--text-dim); font-family: monospace; }
+
+  /* Main View */
+  .main-view { flex: 1; min-width: 0; display: flex; flex-direction: column; overflow: hidden; }
+  .scroll-pane { flex: 1; overflow-y: auto; padding: 20px 24px 36px; }
+
+  /* Buttons & Badges */
+  .btn {
+    display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+    padding: 7px 12px; border-radius: 8px; border: 1px solid var(--border);
+    background: var(--bg-card); color: var(--text); font-size: 12.5px; font-weight: 500;
+    cursor: pointer; transition: all 0.15s; white-space: nowrap;
+  }
+  .btn:hover:not(:disabled) { background: var(--bg-elev); border-color: var(--border-strong); }
+  .btn:disabled { opacity: 0.35; cursor: not-allowed; }
+  .btn-primary {
+    background: linear-gradient(135deg, #0284c7, #4f46e5); color: #fff;
+    border-color: rgba(56,189,248,0.5); font-weight: 600;
+    box-shadow: 0 3px 12px rgba(2,132,199,0.28);
+  }
+  .btn-primary:hover:not(:disabled) { filter: brightness(1.08); }
+  .btn-soft { background: var(--accent-soft); color: var(--accent); border-color: rgba(56,189,248,0.3); }
+  .btn-amber { background: var(--amber-soft); color: var(--amber); border-color: rgba(245,158,11,0.35); }
+  .btn-violet { background: var(--violet-soft); color: var(--violet); border-color: rgba(167,139,250,0.35); }
+  .btn-danger { background: var(--rose-soft); color: var(--rose); border-color: rgba(244,63,94,0.3); }
+  .btn-sm { padding: 4px 9px; font-size: 11.5px; border-radius: 6px; }
+
+  .badge {
+    display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border-radius: 99px;
+    font-size: 11px; font-weight: 600; white-space: nowrap;
+  }
+  .b-ok { background: var(--emerald-soft); color: var(--emerald); }
+  .b-run { background: var(--violet-soft); color: var(--violet); }
+  .b-warn { background: var(--amber-soft); color: var(--amber); }
+  .b-info { background: var(--accent-soft); color: var(--accent); }
+  .b-err { background: var(--rose-soft); color: var(--rose); }
+  .b-muted { background: var(--bg-elev); color: var(--text-muted); }
+
+  /* Cards & Layout */
+  .card {
+    background: var(--bg-card); border: 1px solid var(--border);
+    border-radius: 14px; padding: 18px 20px; margin-bottom: 16px;
+  }
+  .card-hd { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 14px; }
+  .card-title { font-weight: 700; font-size: 14.5px; display: flex; align-items: center; gap: 8px; }
+  .card-sub { font-size: 12px; color: var(--text-muted); }
+
+  /* Global Search Dedicated Hub */
+  .search-hero {
+    max-width: 880px; margin: 4px auto 18px;
+  }
+  .search-mega-box {
+    display: flex; align-items: center; gap: 12px; padding: 12px 16px;
+    border-radius: 14px; background: var(--bg-card); border: 1.5px solid var(--accent);
+    box-shadow: 0 0 0 4px var(--accent-soft), var(--shadow);
+  }
+  .search-mega-box input {
+    flex: 1; border: none; background: transparent; color: var(--text);
+    font-size: 15.5px; outline: none;
+  }
+  .search-hit-row {
+    display: grid; grid-template-columns: 120px 1fr auto; gap: 14px; align-items: center;
+    padding: 12px 14px; border-radius: 11px; background: var(--bg-card); border: 1px solid var(--border);
+    margin-bottom: 8px; cursor: pointer; transition: all 0.14s;
+  }
+  .search-hit-row:hover { border-color: var(--accent); background: var(--bg-elev); }
+
+  /* Project Hero & Video Grid */
+  .hero-strip {
+    display: flex; align-items: center; justify-content: space-between; gap: 16px;
+    padding: 16px 20px; border-radius: 14px; margin-bottom: 16px;
+    background: linear-gradient(135deg, rgba(56,189,248,0.10), rgba(129,140,248,0.08));
+    border: 1px solid var(--border);
+  }
+  .drop-zone {
+    border: 1.5px dashed var(--border-strong); border-radius: 12px; padding: 11px 16px;
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    margin-bottom: 16px; background: var(--bg-panel); color: var(--text-muted); font-size: 12.5px;
+    transition: all 0.15s; cursor: pointer;
+  }
+  .drop-zone:hover { border-color: var(--accent); background: var(--accent-soft); color: var(--text); }
+
+  .video-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(276px, 1fr)); gap: 16px; }
+  .vcard {
+    background: var(--bg-card); border: 1px solid var(--border); border-radius: 13px;
+    overflow: hidden; cursor: pointer; transition: transform 0.18s, border-color 0.18s, box-shadow 0.18s;
+  }
+  .vcard:hover { transform: translateY(-2px); border-color: var(--accent); box-shadow: var(--shadow); }
+  .vcard-thumb { position: relative; aspect-ratio: 16/9; background: #080b10; overflow: hidden; }
+  .vcard-thumb canvas { width: 100%; height: 100%; display: block; }
+  .scrub-hint {
+    position: absolute; top: 8px; left: 8px; font-size: 10.5px; padding: 2px 7px; border-radius: 5px;
+    background: rgba(0,0,0,0.72); color: #f8fafc; backdrop-filter: blur(4px);
+    opacity: 0; transition: opacity 0.15s; pointer-events: none;
+  }
+  .vcard:hover .scrub-hint { opacity: 1; }
+  .duration-chip {
+    position: absolute; bottom: 8px; right: 8px; font-size: 11px; padding: 2px 6px; border-radius: 5px;
+    background: rgba(0,0,0,0.78); color: #fde047; font-weight: 600;
+  }
+  .scrub-bar {
+    position: absolute; left: 0; right: 0; bottom: 0; height: 3px; background: rgba(255,255,255,0.2);
+    opacity: 0; transition: opacity 0.12s;
+  }
+  .vcard:hover .scrub-bar { opacity: 1; }
+  .scrub-fill { height: 100%; background: var(--accent); width: 0%; }
+  .vcard-body { padding: 12px 14px; }
+  .vcard-title { font-weight: 700; font-size: 13.5px; margin-bottom: 4px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .vcard-desc { font-size: 12px; color: var(--text-muted); display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; min-height: 36px; }
+  .vcard-foot { display: flex; align-items: center; justify-content: space-between; margin-top: 10px; gap: 6px; }
+  .tag-row { display: flex; flex-wrap: wrap; gap: 5px; }
+  .tag-pill {
+    font-size: 11px; padding: 2px 8px; border-radius: 99px;
+    background: var(--bg-elev); border: 1px solid var(--border); color: var(--text-muted);
+    cursor: pointer; transition: all 0.12s; display: inline-flex; align-items: center; gap: 4px;
+  }
+  .tag-pill:hover { border-color: var(--accent); color: var(--text); }
+  .tag-pill.selected { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); font-weight: 600; }
+
+  /* Single Video Studio Header & Mode Tabs */
+  .studio-topbar {
+    padding: 12px 22px; background: var(--bg-panel); border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-shrink: 0;
+  }
+  .mode-tabs {
+    display: inline-flex; background: var(--bg-input); padding: 3px; border-radius: 10px;
+    border: 1px solid var(--border); gap: 3px;
+  }
+  .mode-tab {
+    padding: 6px 12px; border-radius: 7px; border: none; background: transparent;
+    color: var(--text-muted); font-size: 12.5px; font-weight: 600; cursor: pointer;
+    display: inline-flex; align-items: center; gap: 6px; transition: all 0.15s; white-space: nowrap;
+  }
+  .mode-tab:hover { color: var(--text); }
+  .mode-tab.active { background: var(--bg-card); color: var(--accent); box-shadow: 0 2px 8px rgba(0,0,0,0.18); }
+
+  /* Mode 1: Timeline Player */
+  .player-layout { display: grid; grid-template-columns: 1.45fr 1fr; gap: 18px; align-items: start; }
+  .player-layout.bottom { grid-template-columns: 1fr; }
+  .video-stage { background: #05070c; border-radius: 14px; overflow: hidden; border: 1px solid var(--border); }
+  .video-canvas-wrap { position: relative; aspect-ratio: 16/9; background: #000; }
+  .video-canvas-wrap canvas { width: 100%; height: 100%; display: block; }
+  .player-overlay-hud { position: absolute; top: 12px; left: 12px; right: 12px; display: flex; justify-content: space-between; pointer-events: none; }
+  .hud-chip {
+    padding: 4px 10px; border-radius: 7px; background: rgba(0,0,0,0.68); color: #f8fafc;
+    font-size: 11.5px; backdrop-filter: blur(6px); border: 1px solid rgba(255,255,255,0.12);
+  }
+  .player-controls { padding: 12px 14px; background: var(--bg-card); border-top: 1px solid var(--border); }
+  .control-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 10px; }
+  .timeline-tracks { position: relative; padding: 8px 0 4px; cursor: pointer; user-select: none; }
+  .track-label { font-size: 10.5px; color: var(--text-dim); margin-bottom: 3px; display: flex; justify-content: space-between; }
+  .track-heat { display: flex; height: 14px; border-radius: 5px; overflow: hidden; gap: 1px; margin-bottom: 6px; }
+  .track-markers { position: relative; height: 16px; background: var(--bg-input); border-radius: 5px; border: 1px solid var(--border); margin-bottom: 6px; }
+  .seg-block { position: absolute; top: 2px; bottom: 2px; border-radius: 3px; cursor: pointer; }
+  .seg-block.hl { background: var(--amber); }
+  .seg-block.dt { background: var(--violet); }
+  .playhead { position: absolute; top: 0; bottom: 0; width: 2px; background: #38bdf8; pointer-events: none; z-index: 5; box-shadow: 0 0 8px #38bdf8; }
+  .playhead::before { content: ""; position: absolute; top: -4px; left: -4px; width: 10px; height: 10px; border-radius: 50%; background: #38bdf8; }
+
+  .timeline-feed { display: flex; flex-direction: column; gap: 8px; max-height: calc(100vh - 205px); overflow-y: auto; padding-right: 4px; }
+  .tl-card { background: var(--bg-card); border: 1px solid var(--border); border-radius: 11px; padding: 11px 13px; cursor: pointer; transition: all 0.15s; }
+  .tl-card:hover { border-color: var(--border-strong); background: var(--bg-elev); }
+  .tl-card.active { border-color: var(--accent); background: var(--accent-soft); box-shadow: inset 3px 0 0 var(--accent); }
+  .tl-card-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 4px; }
+
+  /* Overview / Process / Gallery / Ask */
+  .prose { background: var(--bg-input); border: 1px solid var(--border); border-radius: 10px; padding: 15px 17px; line-height: 1.8; font-size: 13.5px; white-space: pre-wrap; }
+  .diff-add { background: var(--emerald-soft); color: var(--emerald); padding: 1px 4px; border-radius: 4px; border-bottom: 1.5px solid var(--emerald); font-weight: 500; }
+  .compare-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+  .pipe-stepper { display: grid; grid-template-columns: repeat(5, 1fr); gap: 8px; margin-bottom: 16px; }
+  .pipe-node { padding: 10px 12px; border-radius: 10px; border: 1px solid var(--border); background: var(--bg-card); cursor: pointer; text-align: left; color: var(--text); }
+  .pipe-node.active { border-color: var(--accent); background: var(--accent-soft); }
+  .code-box { background: #090c12; color: #cbd5e1; border: 1px solid var(--border); border-radius: 9px; padding: 12px 14px; font-family: monospace; font-size: 12px; overflow-x: auto; max-height: 240px; white-space: pre-wrap; }
+  [data-theme="light"] .code-box { background: #1e293b; color: #e2e8f0; }
+
+  .frame-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(185px, 1fr)); gap: 12px; }
+  .fcard { background: var(--bg-card); border: 1px solid var(--border); border-radius: 10px; overflow: hidden; cursor: pointer; }
+  .fcard:hover { border-color: var(--accent); }
+  .fcard.rejected { opacity: 0.65; border-style: dashed; border-color: var(--rose); }
+  .fcard canvas { width: 100%; aspect-ratio: 16/9; display: block; }
+  .fcard-meta { padding: 7px 9px; font-size: 11px; }
+
+  .chat-wrap { display: flex; flex-direction: column; height: calc(100vh - 210px); }
+  .chat-messages { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 12px; padding-bottom: 14px; }
+  .msg { max-width: 82%; padding: 12px 15px; border-radius: 12px; line-height: 1.65; }
+  .msg.user { align-self: flex-end; background: var(--accent-soft); border: 1px solid rgba(56,189,248,0.35); }
+  .msg.ai { align-self: flex-start; background: var(--bg-card); border: 1px solid var(--border); }
+  .cite-btn {
+    display: inline-flex; align-items: center; gap: 3px; padding: 1px 7px; margin: 0 3px;
+    border-radius: 5px; background: var(--amber-soft); color: var(--amber); border: 1px solid rgba(245,158,11,0.35);
+    font-size: 11.5px; font-family: monospace; font-weight: 600; cursor: pointer;
+  }
+  .chat-input-bar { display: flex; gap: 8px; padding-top: 10px; border-top: 1px solid var(--border); }
+  .chat-input-bar input { flex: 1; padding: 10px 14px; border-radius: 10px; border: 1px solid var(--border); background: var(--bg-input); color: var(--text); outline: none; }
+
+  /* Task Queue & Processing Animation Stage */
+  .anim-stage {
+    position: relative; border-radius: 16px; overflow: hidden;
+    background: radial-gradient(circle at 20% 20%, rgba(56,189,248,0.14), transparent 45%),
+                radial-gradient(circle at 80% 80%, rgba(167,139,250,0.15), transparent 45%),
+                var(--bg-card);
+    border: 1px solid var(--border-strong); padding: 20px; margin-bottom: 18px;
+  }
+  .anim-pipeline-flow { display: grid; grid-template-columns: 1fr 24px 1fr 24px 1fr 24px 1fr; align-items: center; gap: 6px; margin: 14px 0 6px; }
+  .anim-box {
+    background: var(--bg-input); border: 1px solid var(--border); border-radius: 12px;
+    padding: 12px; height: 164px; position: relative; overflow: hidden;
+    display: flex; flex-direction: column; justify-content: space-between; transition: border-color 0.3s, box-shadow 0.3s;
+  }
+  .anim-box.lit { border-color: var(--accent); box-shadow: 0 0 22px rgba(56,189,248,0.22); }
+  .anim-box.lit-v { border-color: var(--violet); box-shadow: 0 0 22px rgba(167,139,250,0.28); }
+  .anim-box.lit-g { border-color: var(--emerald); box-shadow: 0 0 22px rgba(16,185,129,0.22); }
+  .scan-beam {
+    position: absolute; top: 0; bottom: 0; width: 3px;
+    background: linear-gradient(180deg, transparent, #38bdf8, #fde047, #38bdf8, transparent);
+    box-shadow: 0 0 14px 3px rgba(56,189,248,0.75); left: -10%; opacity: 0;
+  }
+  .anim-box.lit .scan-beam { opacity: 1; animation: scanSweep 2.1s ease-in-out infinite; }
+  @keyframes scanSweep { 0% { left: 4%; } 50% { left: 92%; } 100% { left: 4%; } }
+  .film-strip { display: grid; grid-template-columns: repeat(4, 1fr); gap: 5px; margin-top: 6px; }
+  .film-cell { aspect-ratio: 16/10; border-radius: 4px; background: var(--bg-elev); border: 1px solid var(--border); }
+  .film-cell.pop { animation: popIn 0.45s cubic-bezier(.22,1.2,.36,1) both; border-color: var(--accent); }
+  @keyframes popIn { from { opacity: 0; transform: scale(0.6) translateY(8px); } to { opacity: 1; transform: scale(1) translateY(0); } }
+  .sheet-mini { display: grid; grid-template-columns: repeat(4, 1fr); gap: 2px; background: #000; padding: 3px; border-radius: 6px; }
+  .sheet-mini-cell { aspect-ratio: 16/10; border-radius: 2px; }
+  .focus-reticle {
+    position: absolute; inset: 0; border: 2px solid #a78bfa; border-radius: 4px;
+    box-shadow: 0 0 12px rgba(167,139,250,0.85), inset 0 0 8px rgba(167,139,250,0.4);
+    animation: reticlePulse 1.2s ease-in-out infinite;
+  }
+  @keyframes reticlePulse { 0%, 100% { transform: scale(1); opacity: 1; } 50% { transform: scale(1.12); opacity: 0.7; } }
+  .flow-arrow { text-align: center; color: var(--text-dim); font-size: 16px; transition: color 0.3s; }
+  .flow-arrow.active { color: var(--accent); text-shadow: 0 0 10px var(--accent); }
+
+  .slots-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; margin-bottom: 16px; }
+  .slot-card { background: var(--bg-card); border: 1px solid var(--border); border-radius: 12px; padding: 13px 15px; }
+  .slot-pills { display: flex; gap: 6px; margin-top: 8px; }
+  .slot-pill { flex: 1; height: 8px; border-radius: 99px; background: var(--bg-elev); overflow: hidden; position: relative; }
+  .slot-pill.busy::after {
+    content: ""; position: absolute; inset: 0;
+    background: linear-gradient(90deg, var(--accent), var(--violet), var(--accent));
+    background-size: 200% 100%; animation: shimmer 1.4s linear infinite;
+  }
+  @keyframes shimmer { from { background-position: 0% 0; } to { background-position: 200% 0; } }
+
+  /* Reorderable Queue Item */
+  .q-item {
+    display: grid; grid-template-columns: 34px 1.45fr 1fr 100px 230px; align-items: center; gap: 12px;
+    padding: 12px 14px; border-radius: 10px; background: var(--bg-input); border: 1px solid var(--border);
+    margin-bottom: 8px; transition: border-color 0.15s, background 0.15s;
+  }
+  .q-item:hover { border-color: var(--border-strong); }
+  .q-rank {
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    color: var(--text-dim); font-size: 11px; cursor: grab; user-select: none;
+  }
+  .prog-track { height: 7px; border-radius: 99px; background: var(--bg-elev); overflow: hidden; }
+  .prog-bar { height: 100%; border-radius: 99px; background: linear-gradient(90deg, var(--accent), var(--violet)); transition: width 0.3s; }
+
+  /* Settings Modular 2-Column */
+  .settings-shell { display: grid; grid-template-columns: 224px 1fr; height: 100%; overflow: hidden; }
+  .settings-nav {
+    background: var(--bg-panel); border-right: 1px solid var(--border); padding: 16px 10px;
+    display: flex; flex-direction: column; gap: 4px;
+  }
+  .snav-item {
+    display: flex; align-items: center; gap: 9px; padding: 9px 12px; border-radius: 8px;
+    border: none; background: transparent; color: var(--text-muted); font-size: 13px;
+    cursor: pointer; text-align: left; font-weight: 500;
+  }
+  .snav-item:hover { background: var(--bg-hover); color: var(--text); }
+  .snav-item.active { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+
+  .provider-card {
+    background: var(--bg-input); border: 1px solid var(--border); border-radius: 12px;
+    padding: 14px 16px; margin-bottom: 10px; transition: border-color 0.15s;
+  }
+  .provider-card:hover { border-color: var(--border-strong); }
+  .stage-route-row {
+    display: grid; grid-template-columns: 190px 1fr 1fr 120px; align-items: center; gap: 12px;
+    padding: 12px 14px; border-radius: 10px; background: var(--bg-input); border: 1px solid var(--border);
+    margin-bottom: 10px;
+  }
+
+  .form-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+  .form-3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; }
+  .field { display: flex; flex-direction: column; gap: 5px; }
+  .field label { font-size: 12px; color: var(--text-muted); font-weight: 500; }
+  .field input, .field select, .field textarea {
+    padding: 8px 10px; border-radius: 8px; border: 1px solid var(--border);
+    background: var(--bg-input); color: var(--text); font-family: inherit; font-size: 13px; outline: none;
+  }
+  .field input:focus, .field select:focus, .field textarea:focus { border-color: var(--accent); }
+  .theme-cards { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
+  .theme-card { padding: 12px; border-radius: 10px; border: 1.5px solid var(--border); background: var(--bg-input); cursor: pointer; text-align: center; }
+  .theme-card.active { border-color: var(--accent); background: var(--accent-soft); }
+
+  .mirror-row {
+    display: grid; grid-template-columns: 1.4fr 1.8fr 90px 100px; align-items: center; gap: 10px;
+    padding: 10px 12px; border-radius: 9px; border: 1px solid var(--border); background: var(--bg-input);
+    margin-bottom: 8px; font-size: 12.5px; cursor: pointer;
+  }
+  .mirror-row.active { border-color: var(--accent); background: var(--accent-soft); }
+
+  /* Modal & Toast */
+  .modal-backdrop {
+    position: fixed; inset: 0; z-index: 80; background: rgba(4,7,14,0.72);
+    backdrop-filter: blur(6px); display: flex; align-items: center; justify-content: center; padding: 20px;
+  }
+  .modal {
+    width: 620px; max-width: 95vw; background: var(--bg-panel); border: 1px solid var(--border-strong);
+    border-radius: 18px; padding: 24px 26px; box-shadow: var(--shadow);
+  }
+  .toast {
+    position: fixed; bottom: 20px; right: 24px; z-index: 95; padding: 10px 16px; border-radius: 10px;
+    background: var(--bg-card); border: 1px solid var(--accent); color: var(--text);
+    box-shadow: var(--shadow); font-size: 13px; display: none; align-items: center; gap: 8px;
+  }
+  .toast.show { display: flex; animation: popIn 0.25s ease; }
+  .hidden { display: none !important; }
+</style>
+</head>
+<body>
+<div class="window-shell">
+  <!-- Redesigned True Desktop Titlebar -->
+  <header class="titlebar">
+    <!-- Left: Brand + Tiny Version + Breadcrumb -->
+    <div class="titlebar-left">
+      <div class="brand-lockup">
+        <svg width="24" height="24" viewBox="0 0 64 64" fill="none">
+          <defs>
+            <linearGradient id="vs-bg" x1="6" y1="6" x2="58" y2="58" gradientUnits="userSpaceOnUse">
+              <stop offset="0%" stop-color="#0ea5e9"/>
+              <stop offset="55%" stop-color="#4f46e5"/>
+              <stop offset="100%" stop-color="#7c3aed"/>
+            </linearGradient>
+            <linearGradient id="vs-beam" x1="12" y1="48" x2="52" y2="16" gradientUnits="userSpaceOnUse">
+              <stop offset="0%" stop-color="#38bdf8"/>
+              <stop offset="50%" stop-color="#fde047"/>
+              <stop offset="100%" stop-color="#ffffff"/>
+            </linearGradient>
+          </defs>
+          <rect x="4" y="4" width="56" height="56" rx="15" fill="url(#vs-bg)"/>
+          <path d="M16 23V17C16 15.895 16.895 15 18 15H24" stroke="#fff" stroke-width="3.2" stroke-linecap="round"/>
+          <path d="M40 15H46C47.105 15 48 15.895 48 17V23" stroke="#fff" stroke-width="3.2" stroke-linecap="round" opacity="0.85"/>
+          <path d="M16 41V47C16 48.105 16.895 49 18 49H24" stroke="#fff" stroke-width="3.2" stroke-linecap="round" opacity="0.85"/>
+          <path d="M40 49H46C47.105 49 48 48.105 48 47V41" stroke="#fff" stroke-width="3.2" stroke-linecap="round"/>
+          <path d="M26 23.5L39 32L26 40.5V23.5Z" fill="#fff" opacity="0.92"/>
+          <line x1="14" y1="44" x2="50" y2="20" stroke="url(#vs-beam)" stroke-width="2.6" stroke-linecap="round"/>
+          <path d="M47 11L48.7 15.3L53 17L48.7 18.7L47 23L45.3 18.7L41 17L45.3 15.3L47 11Z" fill="#fde047"/>
+        </svg>
+        <span>VideoScan</span>
+        <span class="version-pill">v1.0</span>
+      </div>
+      <div class="breadcrumb" id="breadcrumb"></div>
+    </div>
+
+    <!-- Center: Window Title + Prominent Un-squished Global Search Entry -->
+    <div class="titlebar-center">
+      <button class="spotlight-trigger" onclick="openGlobalSearchHub()" title="打开独立全局搜索中心 (Ctrl+K)">
+        <div class="spotlight-trigger-left">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" style="flex-shrink:0;color:var(--accent)"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+          <span data-i18n="searchPlaceholder">全局搜索视频、细节描述、画面文字 OCR、标签...</span>
+        </div>
+        <span class="kbd">Ctrl + K</span>
+      </button>
+    </div>
+
+    <!-- Right: Status + Quick Switches + Native Desktop Window Controls -->
+    <div class="titlebar-right">
+      <button class="live-pill" onclick="switchNav('queue')" title="查看并发任务队列">
+        <span class="pulse-dot"></span>
+        <span data-i18n="liveQueue">2 任务运行中</span>
+      </button>
+      <button class="btn btn-sm" onclick="toggleLang()" id="langQuickBtn">中 / EN</button>
+      <button class="btn btn-sm" onclick="cycleTheme()" id="themeQuickBtn">🌙 深色</button>
+      <button class="btn btn-sm btn-soft" onclick="openOnboarding()" data-i18n="onboardingBtn">引导</button>
+      <div class="win-controls">
+        <button class="win-btn" title="最小化" onclick="toast('桌面标题栏：最小化窗口')">─</button>
+        <button class="win-btn" title="最大化 / 还原" onclick="toast('桌面标题栏：切换窗口最大化')">□</button>
+        <button class="win-btn close" title="关闭窗口" onclick="toast('桌面标题栏：最小化到托盘或退出')">✕</button>
+      </div>
+    </div>
+  </header>
+
+  <div class="body-shell">
+    <!-- Left Icon Rail (Includes Dedicated Global Search Entry!) -->
+    <nav class="icon-rail">
+      <button class="rail-item" data-nav="search" onclick="openGlobalSearchHub()">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+        <span data-i18n="navSearch">全局搜索</span>
+      </button>
+      <button class="rail-item active" data-nav="library" onclick="switchNav('library')">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="m10 9 5 3-5 3V9z"/></svg>
+        <span data-i18n="navLibrary">媒体库</span>
+      </button>
+      <button class="rail-item" data-nav="tags" onclick="switchNav('tags')">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2H2v10l9.29 9.29a1 1 0 0 0 1.41 0l7.59-7.59a1 1 0 0 0 0-1.41L12 2Z"/><circle cx="7.5" cy="7.5" r="1.5" fill="currentColor"/></svg>
+        <span data-i18n="navTags">标签</span>
+      </button>
+      <button class="rail-item" data-nav="queue" onclick="switchNav('queue')">
+        <span class="rail-badge">2</span>
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z"/></svg>
+        <span data-i18n="navQueue">任务队列</span>
+      </button>
+      <button class="rail-item" data-nav="prompts" onclick="switchNav('prompts')">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m12 3-1.9 5.8a2 2 0 0 1-1.3 1.3L3 12l5.8 1.9a2 2 0 0 1 1.3 1.3L12 21l1.9-5.8a2 2 0 0 1 1.3-1.3L21 12l-5.8-1.9a2 2 0 0 1-1.3-1.3L12 3Z"/></svg>
+        <span data-i18n="navPrompts">提示词</span>
+      </button>
+      <div class="rail-spacer"></div>
+      <button class="rail-item" data-nav="settings" onclick="switchNav('settings')">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/></svg>
+        <span data-i18n="navSettings">设置</span>
+      </button>
+    </nav>
+
+    <!-- View 0: Dedicated Global Search Hub (Independent App Entry!) -->
+    <section id="view-search" class="main-view hidden">
+      <div class="scroll-pane">
+        <div class="search-hero">
+          <div style="text-align:center;margin-bottom:16px">
+            <h2 style="margin:0 0 6px;font-size:20px">🔍 全局智能检索引擎</h2>
+            <div style="font-size:12.5px;color:var(--text-muted)">一键跨项目穿透检索视频标题、总览描述、二阶段高清细节、画面 OCR 文字与时间轴事件</div>
+          </div>
+
+          <div class="search-mega-box">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="var(--accent)" stroke-width="2.2"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+            <input id="megaSearchInput" placeholder="试试搜：抹茶、¥1,280、屋形船、野宫神社、Rust、烟花..." oninput="renderGlobalSearchResults()" />
+            <button class="btn btn-sm" onclick="document.getElementById('megaSearchInput').value=''; renderGlobalSearchResults()">清空</button>
+          </div>
+
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-top:12px;flex-wrap:wrap;gap:8px">
+            <div class="tag-row" id="searchScopeTabs">
+              <button class="tag-pill selected" onclick="setSearchScope('all', this)">全部维度</button>
+              <button class="tag-pill" onclick="setSearchScope('video', this)">🎬 视频与描述</button>
+              <button class="tag-pill" onclick="setSearchScope('ocr', this)">🔤 画面文字 OCR</button>
+              <button class="tag-pill" onclick="setSearchScope('moment', this)">⏱ 具体时间片段</button>
+            </div>
+            <div class="tag-row">
+              <span style="font-size:11.5px;color:var(--text-dim)">热门搜索：</span>
+              <button class="tag-pill" onclick="quickSearch('抹茶')">抹茶</button>
+              <button class="tag-pill" onclick="quickSearch('¥1,280')">¥1,280</button>
+              <button class="tag-pill" onclick="quickSearch('屋形船')">屋形船</button>
+              <button class="tag-pill" onclick="quickSearch('Rust')">Rust</button>
+            </div>
+          </div>
+        </div>
+
+        <div style="max-width:880px;margin:0 auto" id="globalSearchResults"></div>
+      </div>
+    </section>
+
+    <!-- View 1: Library & Projects -->
+    <section id="view-library" class="body-shell" style="flex:1">
+      <aside class="sub-sidebar" id="projectSidebar">
+        <div style="display:flex; gap:6px; margin-bottom:6px">
+          <button class="btn btn-primary btn-sm" style="flex:1" onclick="toast('已打开系统文件选择器（原型演示）')">+ 导入视频</button>
+          <button class="btn btn-sm" onclick="toast('已扫描关联目录，发现 0 个新增视频')">同步</button>
+        </div>
+
+        <div class="sub-section-title"><span data-i18n="smartViews">快捷视图</span></div>
+        <div class="tree-item active" data-proj="all" onclick="selectProject('all')"><div class="tree-left"><span>🗂️ 全部视频</span></div><span class="count-pill">6</span></div>
+        <div class="tree-item" data-proj="starred" onclick="selectProject('starred')"><div class="tree-left"><span>⭐ 精选收藏</span></div><span class="count-pill">2</span></div>
+        <div class="tree-item" data-proj="recent" onclick="selectProject('recent')"><div class="tree-left"><span>🕒 最近完成</span></div><span class="count-pill">4</span></div>
+
+        <div class="sub-section-title">
+          <span data-i18n="projects">项目 / 合集</span>
+          <button class="btn btn-sm" style="padding:1px 6px;font-size:11px" onclick="toast('新建项目弹窗：可绑定专属提示词模板')">+</button>
+        </div>
+        <div class="tree-item" data-proj="kyoto" onclick="selectProject('kyoto')"><div class="tree-left"><span class="dot" style="background:#f59e0b"></span><span>2025 秋季京都旅行</span></div><span class="count-pill">3</span></div>
+        <div class="tree-item" data-proj="tech" onclick="selectProject('tech')"><div class="tree-left"><span class="dot" style="background:#38bdf8"></span><span>录屏与产品演示</span></div><span class="count-pill">2</span></div>
+        <div class="tree-item" data-proj="archive" onclick="selectProject('archive')"><div class="tree-left"><span class="dot" style="background:#10b981"></span><span>老硬盘家庭录像</span></div><span class="count-pill">1</span></div>
+
+        <div class="sub-section-title"><span data-i18n="diskFolders">本地目录树</span></div>
+        <div class="tree-item" data-proj="folder_kyoto" onclick="selectProject('folder_kyoto')"><div class="tree-left"><span>📁 D:\Footage\Kyoto</span></div><span class="count-pill">3</span></div>
+        <div class="tree-item" data-proj="folder_demos" onclick="selectProject('folder_demos')"><div class="tree-left"><span>📁 E:\Demos\2026</span></div><span class="count-pill">2</span></div>
+        <div class="tree-item" data-proj="folder_old" onclick="selectProject('folder_old')"><div class="tree-left"><span>📁 F:\OldDrive\2021</span></div><span class="count-pill">1</span></div>
+      </aside>
+
+      <!-- Sub-view A: Project Browser -->
+      <div class="main-view" id="libraryBrowser">
+        <div class="scroll-pane">
+          <div class="hero-strip">
+            <div>
+              <div style="display:flex;align-items:center;gap:10px">
+                <h2 style="margin:0;font-size:18px" id="projHeaderTitle">全部视频</h2>
+                <span class="badge b-info" id="projPromptBadge">默认提示词：通用视频整理</span>
+              </div>
+              <div style="font-size:12px;color:var(--text-muted);margin-top:4px" class="mono">
+                总时长 42:18 · 已深度解析 4/6 · 累计消耗 14,820 tokens (预估 ¥0.24)
+              </div>
+            </div>
+            <div style="display:flex;gap:8px;align-items:center">
+              <button class="btn btn-sm btn-soft" onclick="switchNav('queue'); startDemoAnim()">⚡ 演示处理动画</button>
+              <button class="btn btn-primary btn-sm" onclick="toast('已将 2 个待处理视频加入并发任务队列')">▶ 批量分析未完成</button>
+            </div>
+          </div>
+
+          <div class="drop-zone" onclick="toast('支持直接从资源管理器拖入 MP4/MOV/MKV 或整个文件夹，自动去重入库')">
+            <span>📥 拖拽视频文件或整个文件夹到此处导入当前项目（自动计算头尾指纹防止重复分析）</span>
+            <span class="badge b-ok">FFmpeg 8.1.2 就绪</span>
+          </div>
+
+          <div class="video-grid" id="libraryVideoGrid"></div>
+        </div>
+      </div>
+
+      <!-- Sub-view B: Single Video Studio (5 Modes) -->
+      <div class="main-view hidden" id="videoStudio">
+        <div class="studio-topbar">
+          <div style="display:flex;align-items:center;gap:10px;min-width:0">
+            <button class="btn btn-sm" onclick="closeVideoStudio()">← 返回列表</button>
+            <div style="min-width:0">
+              <div style="font-weight:700;font-size:14.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis" id="studioTitle">岚山竹林与渡月桥日落慢游</div>
+              <div class="mono" style="font-size:11.5px;color:var(--text-muted)" id="studioMeta">kyoto_arashiyama_4k.mp4 · 08:32 · 3840×2160 · ¥0.09</div>
+            </div>
+          </div>
+
+          <div class="mode-tabs">
+            <button class="mode-tab active" data-vmode="timeline" onclick="switchVideoMode('timeline')">⏱ 时间轴预览</button>
+            <button class="mode-tab" data-vmode="overview" onclick="switchVideoMode('overview')">✨ 总览成果</button>
+            <button class="mode-tab" data-vmode="process" onclick="switchVideoMode('process')">🔬 过程透视</button>
+            <button class="mode-tab" data-vmode="gallery" onclick="switchVideoMode('gallery')">🖼️ 帧画廊</button>
+            <button class="mode-tab" data-vmode="ask" onclick="switchVideoMode('ask')">💬 视频追问</button>
+          </div>
+
+          <div style="display:flex;gap:6px">
+            <button class="btn btn-sm" onclick="toast('已导出终版 Markdown 报告 + 剪辑标记')">导出 MD</button>
+            <button class="btn btn-sm btn-primary" onclick="switchNav('queue'); startDemoAnim()">重跑分析</button>
+          </div>
+        </div>
+
+        <div class="scroll-pane">
+          <!-- Mode 1: Timeline Player -->
+          <div id="vmode-timeline">
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
+              <div style="font-size:12px;color:var(--text-muted)">点击右侧任意时间段描述、精彩高光或细节标注，播放器将立即跳转；播放时右侧自动高亮同步。</div>
+              <button class="btn btn-sm" onclick="togglePlayerLayout()" id="layoutToggleBtn">切换为：时间轴在视频下方</button>
+            </div>
+            <div class="player-layout" id="playerLayout">
+              <div class="video-stage">
+                <div class="video-canvas-wrap">
+                  <canvas id="playerCanvas" width="960" height="540"></canvas>
+                  <div class="player-overlay-hud">
+                    <span class="hud-chip" id="hudSceneBadge">当前场景：步入岚山竹林小径</span>
+                    <span class="hud-chip mono" id="hudTimeBadge">00:00 / 08:32</span>
+                  </div>
+                </div>
+                <div class="player-controls">
+                  <div class="control-row">
+                    <div style="display:flex;align-items:center;gap:8px">
+                      <button class="btn btn-primary btn-sm" id="playPauseBtn" onclick="togglePlay()">▶ 播放</button>
+                      <button class="btn btn-sm" onclick="seekRel(-10)">-10s</button>
+                      <button class="btn btn-sm" onclick="seekRel(10)">+10s</button>
+                      <select onchange="playerSpeed=Number(this.value)" style="background:var(--bg-input);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:3px 6px;font-size:11.5px">
+                        <option value="1">1.0x</option>
+                        <option value="2">2.0x</option>
+                        <option value="4" selected>4.0x (演示倍速)</option>
+                      </select>
+                    </div>
+                    <div style="display:flex;gap:6px">
+                      <button class="btn btn-sm btn-amber" onclick="toast('已使用 FFmpeg -c copy 无损剪出当前片段至 exports/clip_03m12s.mp4')">✂️ 无损剪出当前片段</button>
+                      <button class="btn btn-sm btn-violet" onclick="toast('已在当前时间点手动追加一个「细节细看片段」')">+ 标为细节段</button>
+                    </div>
+                  </div>
+                  <div class="timeline-tracks" onclick="handleTimelineClick(event)">
+                    <div class="playhead" id="playhead" style="left:0%"></div>
+                    <div class="track-label"><span>画面变化热度轨（红=高动态 · 蓝=普通 · 灰=静止）</span><span class="mono" id="trackCursorText">00:00</span></div>
+                    <div class="track-heat" id="heatTrack"></div>
+                    <div class="track-label"><span>琥珀=精彩高潮片段 · 紫罗兰=二阶段 AI 高清精看片段</span><span>点击轨道任意处跳转</span></div>
+                    <div class="track-markers" id="markerTrack"></div>
+                  </div>
+                </div>
+              </div>
+              <div>
+                <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
+                  <strong style="font-size:13.5px">时间顺序剧情与细节描述（点击跳播）</strong>
+                  <span class="badge b-info">7 个时间节点</span>
+                </div>
+                <div class="timeline-feed" id="timelineFeed"></div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Mode 2: Overview Report -->
+          <div id="vmode-overview" class="hidden">
+            <div class="card">
+              <div class="card-hd">
+                <div>
+                  <div class="card-title">✨ 最终视频描述（已融合二阶段高清细节）</div>
+                  <div class="card-sub">总览：百炼 qwen-vl-plus · 细看：百炼 qwen-vl-max · 耗时 18.4s · 预估 ¥0.09</div>
+                </div>
+                <div style="display:flex;gap:6px">
+                  <button class="btn btn-sm" onclick="toast('已复制完整 Markdown 报告')">复制 Markdown</button>
+                  <button class="btn btn-sm btn-amber" onclick="toast('已批量无损剪出全部精彩片段')">✂️ 批量导出精彩片段</button>
+                </div>
+              </div>
+              <div class="prose" style="border-color:rgba(16,185,129,0.4)">整段录像记录了深秋下午在京都岚山从竹林小径步行至渡月桥观赏日落并探访河畔抹茶馆的完整行程。
+
+开场（00:00~01:45）手持沿岚山竹林步道缓缓前行，阳光穿透高耸翠竹形成明显丁达尔光束，左侧出现木质指路牌清晰标示「野宮神社 200m / 渡月橋 450m」。中段（01:45~04:10）转入桂川河畔一家木质窗格茶室，高清细看确认桌上摆放着陶瓷茶碗盛装的浓厚宇治抹茶（拉花呈枫叶纹）、两块撒有黄豆粉的蕨饼，以及立式手写菜单牌「宇治抹茶セット ¥1,280 / 本日の和菓子 ¥680」。
+
+后段（04:10~08:32）重返渡月桥河岸迎来全片视觉高潮：夕阳将远山红叶与水面染成金橙色，一艘传统木质屋形船从桥洞下缓缓划过，船夫身着深蓝法被并用长竹竿撑船，岸边多位穿着和服的游客举起相机留影，收尾镜头稳稳停留在暮色微蓝的渡月桥倒影上。</div>
+            </div>
+            <div class="compare-2">
+              <div class="card">
+                <div class="card-hd"><div class="card-title">🏷️ 智能标签（支持手动增删）</div></div>
+                <div class="tag-row" id="editableTagList" style="margin-bottom:10px"></div>
+                <div style="display:flex;gap:6px">
+                  <input id="newTagInput" placeholder="输入自定义标签后回车..." style="flex:1;padding:6px 10px;border-radius:7px;border:1px solid var(--border);background:var(--bg-input);color:var(--text)" onkeydown="if(event.key==='Enter') addVideoTag()" />
+                  <button class="btn btn-sm btn-soft" onclick="addVideoTag()">+ 添加</button>
+                </div>
+              </div>
+              <div class="card">
+                <div class="card-hd"><div class="card-title">🔤 二阶段高清识别出的画面文字（点击跳播）</div></div>
+                <div class="tag-row">
+                  <button class="cite-btn" onclick="jumpToTime(58)">[00:58] 野宮神社 200m / 渡月橋 450m</button>
+                  <button class="cite-btn" onclick="jumpToTime(192)">[03:12] 宇治抹茶セット ¥1,280</button>
+                  <button class="cite-btn" onclick="jumpToTime(204)">[03:24] 本日の和菓子 ¥680</button>
+                  <button class="cite-btn" onclick="jumpToTime(340)">[05:40] 嵐山通船 · 渡月橋</button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Mode 3: Pipeline Inspector -->
+          <div id="vmode-process" class="hidden">
+            <div class="pipe-stepper">
+              <button class="pipe-node active" data-pstep="1" onclick="selectPipeStep(1)"><div class="mono" style="font-size:10.5px;color:var(--text-dim)">STEP 1 · 3.2s</div><div style="font-weight:700;margin-top:2px">自适应抽帧 & 大图</div><div style="font-size:11px;color:var(--emerald)">25 帧 / 1 张大图</div></button>
+              <button class="pipe-node" data-pstep="2" onclick="selectPipeStep(2)"><div class="mono" style="font-size:10.5px;color:var(--text-dim)">STEP 2 · 4.8s</div><div style="font-weight:700;margin-top:2px">总览大图送模型</div><div style="font-size:11px;color:var(--accent)">qwen-vl-plus · 2.1k tok</div></button>
+              <button class="pipe-node" data-pstep="3" onclick="selectPipeStep(3)"><div class="mono" style="font-size:10.5px;color:var(--text-dim)">STEP 3 · 可编辑</div><div style="font-weight:700;margin-top:2px">挑出细节片段</div><div style="font-size:11px;color:var(--amber)">已选 3 段待细看</div></button>
+              <button class="pipe-node" data-pstep="4" onclick="selectPipeStep(4)"><div class="mono" style="font-size:10.5px;color:var(--text-dim)">STEP 4 · 7.9s</div><div style="font-weight:700;margin-top:2px">二次抽帧 & 精看</div><div style="font-size:11px;color:var(--violet)">qwen-vl-max · 24 高清帧</div></button>
+              <button class="pipe-node" data-pstep="5" onclick="selectPipeStep(5)"><div class="mono" style="font-size:10.5px;color:var(--text-dim)">STEP 5 · 2.5s</div><div style="font-weight:700;margin-top:2px">细节融合对比</div><div style="font-size:11px;color:var(--emerald)">Diff 高亮增补</div></button>
+            </div>
+            <div id="pipeStepDetail"></div>
+          </div>
+
+          <!-- Mode 4: Frame Gallery -->
+          <div id="vmode-gallery" class="hidden">
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px">
+              <div class="tag-row">
+                <button class="tag-pill selected" onclick="renderGallery('all', this)">全部帧 (12)</button>
+                <button class="tag-pill" onclick="renderGallery('hot', this)">🔥 高动态热段 (4)</button>
+                <button class="tag-pill" onclick="renderGallery('detail', this)">🔍 二阶段高清细节帧 (5)</button>
+                <button class="tag-pill" onclick="renderGallery('rejected', this)">🚫 质检淘汰帧 (3)</button>
+              </div>
+              <span style="font-size:12px;color:var(--text-muted)">悬停卡片可设为视频封面或跳播</span>
+            </div>
+            <div class="frame-grid" id="galleryGrid"></div>
+          </div>
+
+          <!-- Mode 5: Ask Video -->
+          <div id="vmode-ask" class="hidden">
+            <div class="card chat-wrap" style="margin-bottom:0">
+              <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
+                <div>
+                  <div class="card-title">💬 视频深度追问（基于已提取的时间轴、大图与细节记忆）</div>
+                  <div class="card-sub">若追问涉及未看清的区间，模型可按需触发临时高精度抽帧回答</div>
+                </div>
+                <div class="tag-row">
+                  <button class="tag-pill" onclick="askQuestion('茶室里的手写菜单写了什么价格？')">茶室菜单价格？</button>
+                  <button class="tag-pill" onclick="askQuestion('渡月桥游船是什么时候出现的？')">游船何时出现？</button>
+                </div>
+              </div>
+              <div class="chat-messages" id="chatMessages">
+                <div class="msg ai">你好！我已经看过这段 08:32 的京都岚山录像。点击我回答里的黄色时间戳即可精准跳到对应画面。</div>
+              </div>
+              <div class="chat-input-bar">
+                <input id="chatInput" placeholder="向 AI 追问视频里的任何细节..." onkeydown="if(event.key==='Enter') sendChat()" />
+                <button class="btn btn-primary" onclick="sendChat()">发送追问</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- View 2: Tags Explorer -->
+    <section id="view-tags" class="main-view hidden">
+      <div class="studio-topbar">
+        <div>
+          <div style="font-weight:700;font-size:15px">🏷️ 标签中心 · Tags Explorer</div>
+          <div style="font-size:12px;color:var(--text-muted)">按项目/文件夹范围组合筛选多标签，支持同义标签合并与悬停刷帧预览</div>
+        </div>
+        <div style="display:flex;gap:8px;align-items:center">
+          <select id="tagProjFilter" onchange="renderTagsView()" style="padding:6px 10px;border-radius:8px;border:1px solid var(--border);background:var(--bg-input);color:var(--text)">
+            <option value="all">全部项目与文件夹</option>
+            <option value="kyoto">项目：2025 秋季京都旅行</option>
+            <option value="tech">项目：录屏与产品演示</option>
+            <option value="archive">项目：老硬盘家庭录像</option>
+          </select>
+          <div class="mode-tabs">
+            <button class="mode-tab active" id="matchAndBtn" onclick="setTagLogic('AND')">同时包含 (AND)</button>
+            <button class="mode-tab" id="matchOrBtn" onclick="setTagLogic('OR')">包含任一 (OR)</button>
+          </div>
+          <button class="btn btn-sm btn-soft" onclick="toast('已打开同义标签合并工具')">合并标签</button>
+        </div>
+      </div>
+      <div class="scroll-pane">
+        <div class="card">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
+            <strong style="font-size:13px">点击多选标签进行组合筛选（已选 <span id="selectedTagCount">0</span> 个）</strong>
+            <button class="btn btn-sm" onclick="clearTagFilter()">清空已选</button>
+          </div>
+          <div class="tag-row" id="tagCloudBox"></div>
+        </div>
+        <div style="margin-bottom:10px;font-size:12.5px;color:var(--text-muted)">
+          筛选结果：共命中 <strong id="tagHitCount" style="color:var(--text)">0</strong> 个视频
+        </div>
+        <div class="video-grid" id="tagResultGrid"></div>
+      </div>
+    </section>
+
+    <!-- View 3: Task Queue with Up / Down Reordering & Animations -->
+    <section id="view-queue" class="main-view hidden">
+      <div class="studio-topbar">
+        <div>
+          <div style="font-weight:700;font-size:15px">⚡ 任务队列与实时并发引擎</div>
+          <div style="font-size:12px;color:var(--text-muted)">抽帧与模型请求双通道并发调度 · 支持上移/下移调序、暂停、取消与断点续跑</div>
+        </div>
+        <div style="display:flex;gap:8px">
+          <button class="btn btn-primary btn-sm" onclick="startDemoAnim()">✨ 播放处理过程亮点动画</button>
+          <button class="btn btn-sm" onclick="toast('已暂停所有排队中的新任务')">全部暂停</button>
+          <button class="btn btn-sm" onclick="toast('已重试所有失败任务（断点续跑）')">重试失败项</button>
+        </div>
+      </div>
+      <div class="scroll-pane">
+        <div class="slots-grid">
+          <div class="slot-card">
+            <div style="display:flex;justify-content:space-between;font-size:12px">
+              <span>本地抽帧并发槽位 (FFmpeg)</span><strong class="mono" style="color:var(--accent)">2 / 2 运行中</strong>
+            </div>
+            <div class="slot-pills"><div class="slot-pill busy"></div><div class="slot-pill busy"></div></div>
+          </div>
+          <div class="slot-card">
+            <div style="display:flex;justify-content:space-between;font-size:12px">
+              <span>视觉大模型并发槽位 (API)</span><strong class="mono" style="color:var(--violet)">2 / 3 运行中</strong>
+            </div>
+            <div class="slot-pills"><div class="slot-pill busy"></div><div class="slot-pill busy"></div><div class="slot-pill"></div></div>
+          </div>
+          <div class="slot-card">
+            <div style="display:flex;justify-content:space-between;font-size:12px">
+              <span>本次队列预计耗时 / 费用</span><strong class="mono" style="color:var(--emerald)">约 1m 20s · ¥0.19</strong>
+            </div>
+            <div style="font-size:11.5px;color:var(--text-muted);margin-top:6px">总览大图 4 张 + 预计细节段 7 个</div>
+          </div>
+        </div>
+
+        <!-- Signature Processing Animation Showcase -->
+        <div class="anim-stage">
+          <div style="display:flex;justify-content:space-between;align-items:center">
+            <div>
+              <div style="font-weight:700;font-size:14.5px;display:flex;align-items:center;gap:8px">
+                <span class="pulse-dot"></span> 正在透视处理：kyoto_fushimi_inari.mp4
+                <span class="badge b-run" id="animPhaseBadge">阶段 1/4 · 自适应激光扫帧</span>
+              </div>
+              <div style="font-size:12px;color:var(--text-muted);margin-top:2px" id="animStatusLine">
+                正在以 5fps 采样并计算 8×8 分块帧差，实时过滤模糊与过暗画面...
+              </div>
+            </div>
+            <button class="btn btn-sm btn-violet" onclick="startDemoAnim()">↻ 重新演示动画</button>
+          </div>
+
+          <div class="anim-pipeline-flow">
+            <div class="anim-box lit" id="animBox1">
+              <div class="scan-beam"></div>
+              <div style="display:flex;justify-content:space-between;font-size:11.5px;font-weight:600"><span>1. 激光扫帧挑帧</span><span class="mono" style="color:var(--accent)" id="animCount1">0/8 帧</span></div>
+              <div class="film-strip" id="animFilmStrip"></div>
+              <div style="font-size:10.5px;color:var(--text-dim)">全局+8×8 分块差异 · 跳过糊帧</div>
+            </div>
+            <div class="flow-arrow active" id="arr1">➜</div>
+            <div class="anim-box" id="animBox2">
+              <div style="display:flex;justify-content:space-between;font-size:11.5px;font-weight:600"><span>2. 合成总览大图</span><span class="mono" style="color:var(--amber)">5×5 角标</span></div>
+              <div class="sheet-mini" id="animMiniSheet"></div>
+              <div style="font-size:10.5px;color:var(--text-dim)">左上角压印 MM:SS/TOTAL</div>
+            </div>
+            <div class="flow-arrow" id="arr2">➜</div>
+            <div class="anim-box" id="animBox3">
+              <div style="display:flex;justify-content:space-between;font-size:11.5px;font-weight:600"><span>3. AI 聚焦放大细看</span><span class="mono" style="color:var(--violet)">02:18~02:34</span></div>
+              <div style="position:relative;flex:1;margin:6px 0;border-radius:7px;background:linear-gradient(135deg,#2a1638,#112036);overflow:hidden;display:flex;align-items:center;justify-content:center">
+                <div style="width:62%;height:68%;position:relative;border-radius:5px;background:linear-gradient(135deg,#f59e0b55,#a78bfa66);display:flex;align-items:center;justify-content:center;font-size:11px;font-weight:700;color:#fff">
+                  千本鸟居牌匾特写
+                  <div class="focus-reticle" id="animReticle" style="display:none"></div>
+                </div>
+              </div>
+              <div style="font-size:10.5px;color:var(--text-dim)" id="animFocusHint">等待总览模型圈定细节段</div>
+            </div>
+            <div class="flow-arrow" id="arr3">➜</div>
+            <div class="anim-box" id="animBox4">
+              <div style="display:flex;justify-content:space-between;font-size:11.5px;font-weight:600"><span>4. 细节融合写回</span><span class="mono" style="color:var(--emerald)">Enriched</span></div>
+              <div style="font-size:11px;line-height:1.5;color:var(--text-muted);flex:1;margin-top:6px;overflow:hidden" id="animStreamOut">等待进入融合阶段...</div>
+              <div style="font-size:10.5px;color:var(--emerald)" id="animTagPop"></div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Reorderable Queue List -->
+        <div class="card">
+          <div class="card-hd">
+            <div class="card-title">任务列表（点击 ↑ / ↓ 实时调整队列优先级顺序）</div>
+            <span class="card-sub">支持上移、下移、置顶与断点续跑</span>
+          </div>
+          <div id="queueListBox"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- View 4: Prompt Studio -->
+    <section id="view-prompts" class="main-view hidden">
+      <div class="studio-topbar">
+        <div>
+          <div style="font-weight:700;font-size:15px">✨ 提示词工坊 · Prompt Studio</div>
+          <div style="font-size:12px;color:var(--text-muted)">多套场景模板、三阶段提示词自定义，支持按项目绑定默认提示词</div>
+        </div>
+        <div style="display:flex;gap:8px">
+          <button class="btn btn-sm" onclick="toast('已导入提示词模板 JSON')">导入模板</button>
+          <button class="btn btn-sm btn-primary" onclick="toast('提示词配置已保存')">保存配置</button>
+        </div>
+      </div>
+      <div class="scroll-pane">
+        <div class="form-3" style="margin-bottom:16px">
+          <div class="card" style="margin:0;border-color:var(--accent);background:var(--accent-soft);cursor:pointer">
+            <div style="font-weight:700">通用视频整理（默认）</div>
+            <div style="font-size:12px;color:var(--text-muted);margin-top:4px">总览全局、打标签、挑出细节丰富的片段再放大细看。</div>
+          </div>
+          <div class="card" style="margin:0;cursor:pointer" onclick="toast('已切换为「旅行 / 日常 Vlog 回忆录」')">
+            <div style="font-weight:700">旅行 / Vlog 回忆录 <span class="badge b-warn">京都项目</span></div>
+            <div style="font-size:12px;color:var(--text-muted);margin-top:4px">侧重地点路牌文字、美食特写、人物互动与高光筛选。</div>
+          </div>
+          <div class="card" style="margin:0;cursor:pointer" onclick="toast('已切换为「录屏 / 教程精析」')">
+            <div style="font-weight:700">录屏 / 教程精析 <span class="badge b-info">演示项目</span></div>
+            <div style="font-size:12px;color:var(--text-muted);margin-top:4px">聚焦软件界面文字、代码/命令 OCR、关键操作步骤。</div>
+          </div>
+        </div>
+        <div class="card">
+          <div class="card-hd">
+            <div class="card-title">阶段 1：总览大图提示词（可自由改写）</div>
+            <div class="tag-row">
+              <span class="tag-pill selected">{{filename}}</span>
+              <span class="tag-pill selected">{{duration_str}}</span>
+              <span class="tag-pill selected">{{sheet_count}}</span>
+              <span class="tag-pill selected">{{frame_index_table}}</span>
+            </div>
+          </div>
+          <div class="field">
+            <textarea rows="9">请结合视频信息与附带的 {{sheet_count}} 张总览大图，对整段视频进行总体分析（{{filename}}，时长 {{duration_str}}）：
+1. 用 300~500 字按时间顺序总览视频环境、人物、核心事件与画面风格；
+2. 打出 5~10 个精准中文标签，并标注精彩高潮片段 highlights；
+3. 挑出 2~5 个信息密度高、包含文字/物品/细腻动作的 detail_segments（起止秒数 + 挑出原因），交给下一阶段二次高精度抽帧细看。</textarea>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- View 5: Modular Settings Center (Separated Providers vs Stage Model Routing + Storage Dir!) -->
+    <section id="view-settings" class="main-view hidden">
+      <div class="settings-shell">
+        <aside class="settings-nav">
+          <div class="sub-section-title" style="padding-top:2px">设置中心</div>
+          <button class="snav-item active" data-stab="general" onclick="switchSettingsTab('general')">🎨 通用与外观</button>
+          <button class="snav-item" data-stab="providers" onclick="switchSettingsTab('providers')">🔌 供应商管理</button>
+          <button class="snav-item" data-stab="routing" onclick="switchSettingsTab('routing')">🧠 阶段模型分配</button>
+          <button class="snav-item" data-stab="picker" onclick="switchSettingsTab('picker')">🎞️ 抽帧与大图引擎</button>
+          <button class="snav-item" data-stab="concurrency" onclick="switchSettingsTab('concurrency')">⚡ 任务与并发控制</button>
+          <button class="snav-item" data-stab="deps" onclick="switchSettingsTab('deps')">📦 组件与国内源</button>
+          <button class="snav-item" data-stab="storage" onclick="switchSettingsTab('storage')">💾 存储与数据管理</button>
+        </aside>
+
+        <div class="scroll-pane">
+          <!-- Tab 1: General & Appearance -->
+          <div id="stab-general">
+            <div class="card">
+              <div class="card-hd"><div class="card-title">🎨 外观主题与界面语言</div></div>
+              <div class="field" style="margin-bottom:16px">
+                <label>主题模式（点击实时切换）</label>
+                <div class="theme-cards">
+                  <div class="theme-card active" data-topt="dark" onclick="setTheme('dark')"><div style="font-size:20px;margin-bottom:4px">🌙</div><div style="font-weight:700">深色暗房</div><div style="font-size:11px;color:var(--text-muted)">影视后期暗色护眼</div></div>
+                  <div class="theme-card" data-topt="light" onclick="setTheme('light')"><div style="font-size:20px;margin-bottom:4px">☀️</div><div style="font-weight:700">浅色纸白</div><div style="font-size:11px;color:var(--text-muted)">明亮柔和清爽阅读</div></div>
+                  <div class="theme-card" data-topt="system" onclick="setTheme('system')"><div style="font-size:20px;margin-bottom:4px">💻</div><div style="font-weight:700">跟随系统</div><div style="font-size:11px;color:var(--text-muted)">自动适配 Windows 主题</div></div>
+                </div>
+              </div>
+              <div class="form-2">
+                <div class="field"><label>界面语言 (Language)</label><select id="langSelect" onchange="setLang(this.value)"><option value="zh">简体中文 (Chinese)</option><option value="en">English (US)</option></select></div>
+                <div class="field"><label>界面布局密度</label><select><option>标准舒适（推荐）</option><option>紧凑高密度</option></select></div>
+                <div class="field"><label>关闭主窗口时</label><select><option>最小化到系统托盘（后台继续跑队列）</option><option>直接退出程序</option></select></div>
+                <div class="field"><label>处理过程动效</label><select><option>开启完整扫描与聚焦动效（默认）</option><option>减弱动画</option></select></div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Tab 2: Providers Management (Separated!) -->
+          <div id="stab-providers" class="hidden">
+            <div class="card">
+              <div class="card-hd">
+                <div>
+                  <div class="card-title">🔌 模型供应商管理（Providers）</div>
+                  <div class="card-sub">集中管理多家云端 / 本地 OpenAI 兼容供应商的密钥、接口地址、可用模型列表与单价；添加后即可在「阶段模型分配」中按需选用</div>
+                </div>
+                <button class="btn btn-primary btn-sm" onclick="openAddProviderModal()">+ 添加供应商</button>
+              </div>
+              <div id="providerListBox"></div>
+            </div>
+          </div>
+
+          <!-- Tab 3: Stage Model Assignment (Separated!) -->
+          <div id="stab-routing" class="hidden">
+            <div class="card">
+              <div class="card-hd">
+                <div>
+                  <div class="card-title">🧠 不同阶段模型分配（Model Routing）</div>
+                  <div class="card-sub">灵活为工作流的每个环节指派不同供应商与模型（例如：总览用便宜快的视觉模型，细节精看用旗舰视觉模型，融合用纯文本模型省钱）</div>
+                </div>
+                <button class="btn btn-sm btn-soft" onclick="switchSettingsTab('providers')">去管理供应商 →</button>
+              </div>
+
+              <div id="stageRoutingBox"></div>
+
+              <div style="margin-top:12px;padding:12px 14px;border-radius:10px;background:var(--accent-soft);border:1px solid rgba(56,189,248,0.28);font-size:12.5px">
+                💡 <strong>省钱推荐组合：</strong> 阶段 1 总览用 <code class="mono">qwen-vl-plus</code> 或 <code class="mono">gemini-2.5-flash</code>，阶段 2 细节精看用 <code class="mono">qwen-vl-max</code> 或 <code class="mono">gpt-4o</code>，阶段 3 融合用纯文本 <code class="mono">qwen-plus</code>（或零费用结构化拼接）。
+              </div>
+            </div>
+          </div>
+
+          <!-- Tab 4: Picker & Estimator -->
+          <div id="stab-picker" class="hidden">
+            <div class="card">
+              <div class="card-hd"><div class="card-title">🎞️ 抽帧器参数与实时费用估算器</div></div>
+              <div class="form-3" style="margin-bottom:16px">
+                <div class="field"><label>预算模式</label><select id="estMode" onchange="updateEstimator()"><option value="1">经济模式（约 1 帧/秒）</option><option value="2">精确模式（约 2 帧/秒）</option></select></div>
+                <div class="field"><label>自动模式帧数上限保护</label><input id="estCap" type="number" value="150" oninput="updateEstimator()" /></div>
+                <div class="field"><label>总览大图网格</label><select id="estGrid" onchange="updateEstimator()"><option value="25">5×5 = 25 格/张</option><option value="16">4×4 = 16 格/张</option></select></div>
+              </div>
+              <div style="background:var(--bg-input);border:1px solid var(--border);border-radius:10px;padding:14px">
+                <div style="display:flex;justify-content:space-between;margin-bottom:8px">
+                  <span>拖动模拟视频时长：<strong id="estDurLabel" style="color:var(--accent)">10 分钟</strong></span>
+                  <span class="mono" id="estResult" style="color:var(--emerald);font-weight:700"></span>
+                </div>
+                <input type="range" min="1" max="60" value="10" style="width:100%;accent-color:var(--accent)" oninput="document.getElementById('estDurLabel').textContent=this.value+' 分钟'; updateEstimator(this.value)" />
+              </div>
+            </div>
+          </div>
+
+          <!-- Tab 5: Concurrency -->
+          <div id="stab-concurrency" class="hidden">
+            <div class="card">
+              <div class="card-hd"><div class="card-title">⚡ 任务队列与并发控制</div></div>
+              <div class="form-2">
+                <div class="field">
+                  <label>本地抽帧并发任务数：<strong id="cExtVal" style="color:var(--accent)">2</strong> 个视频同时抽帧</label>
+                  <input type="range" min="1" max="6" value="2" style="accent-color:var(--accent)" oninput="document.getElementById('cExtVal').textContent=this.value" />
+                </div>
+                <div class="field">
+                  <label>视觉模型 API 并发请求数：<strong id="cApiVal" style="color:var(--violet)">3</strong> 路并发</label>
+                  <input type="range" min="1" max="10" value="3" style="accent-color:var(--violet)" oninput="document.getElementById('cApiVal').textContent=this.value" />
+                </div>
+                <div class="field"><label>单次接口超时时间 (秒)</label><input type="number" value="180" /></div>
+                <div class="field"><label>遇到 429 / 网络抖动自动重试次数</label><input type="number" value="3" /></div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Tab 6: Components & China Mirrors -->
+          <div id="stab-deps" class="hidden">
+            <div class="card">
+              <div class="card-hd">
+                <div>
+                  <div class="card-title">📦 FFmpeg / FFprobe 自动发现与一键安装</div>
+                  <div class="card-sub">安装到应用私有目录，免配置系统环境变量</div>
+                </div>
+                <div style="display:flex;gap:8px">
+                  <button class="btn btn-sm" onclick="runMirrorSpeedTest()">🚀 一键测速</button>
+                  <button class="btn btn-sm btn-primary" onclick="simulateFfmpegInstall()">⬇ 从所选源一键安装</button>
+                </div>
+              </div>
+              <div style="display:flex;gap:12px;margin-bottom:14px">
+                <div style="flex:1;padding:10px 12px;border-radius:9px;background:var(--emerald-soft);border:1px solid rgba(16,185,129,0.3)">
+                  <div style="font-weight:700;color:var(--emerald)">✓ ffmpeg.exe 已就绪 (v8.1.2)</div>
+                  <div class="mono" style="font-size:11px;color:var(--text-muted)">来源：系统 PATH 自动发现</div>
+                </div>
+                <div style="flex:1;padding:10px 12px;border-radius:9px;background:var(--emerald-soft);border:1px solid rgba(16,185,129,0.3)">
+                  <div style="font-weight:700;color:var(--emerald)">✓ ffprobe.exe 已就绪 (v8.1.2)</div>
+                  <div class="mono" style="font-size:11px;color:var(--text-muted)">来源：系统 PATH 自动发现</div>
+                </div>
+              </div>
+              <div id="installProgWrap" class="hidden" style="margin-bottom:14px;padding:12px;border-radius:10px;background:var(--bg-input);border:1px solid var(--accent)">
+                <div style="display:flex;justify-content:space-between;font-size:12px;margin-bottom:6px">
+                  <span id="installProgText">正在下载...</span><span class="mono" id="installProgPct">0%</span>
+                </div>
+                <div class="prog-track"><div class="prog-bar" id="installProgBar" style="width:0%"></div></div>
+              </div>
+              <div id="mirrorList">
+                <div class="mirror-row active" onclick="pickMirror(this)">
+                  <div><strong>🌟 gh-proxy.com 国内加速源</strong><div style="font-size:11px;color:var(--text-muted)">BtbN Windows x64（实测首选）</div></div>
+                  <div class="mono" style="font-size:11px;color:var(--text-dim);overflow:hidden;text-overflow:ellipsis">https://gh-proxy.com/https://github.com/BtbN/...</div>
+                  <span class="badge b-ok mirror-ping">实测 1.1s</span>
+                  <span style="text-align:right;color:var(--accent);font-weight:600">当前选中</span>
+                </div>
+                <div class="mirror-row" onclick="pickMirror(this)">
+                  <div><strong>Gyan.dev 官方直连源</strong><div style="font-size:11px;color:var(--text-muted)">ffmpeg-release-essentials.zip（轻量精简）</div></div>
+                  <div class="mono" style="font-size:11px;color:var(--text-dim);overflow:hidden;text-overflow:ellipsis">https://www.gyan.dev/ffmpeg/builds/ffmpeg-...</div>
+                  <span class="badge b-ok mirror-ping">实测 2.5s</span>
+                  <span style="text-align:right;color:var(--text-dim)">点击切换</span>
+                </div>
+                <div class="mirror-row" onclick="pickMirror(this)">
+                  <div><strong>ghproxy.net 国内备用源</strong><div style="font-size:11px;color:var(--text-muted)">BtbN Windows x64 备用节点</div></div>
+                  <div class="mono" style="font-size:11px;color:var(--text-dim);overflow:hidden;text-overflow:ellipsis">https://ghproxy.net/https://github.com/BtbN/...</div>
+                  <span class="badge b-warn mirror-ping">实测 6.6s</span>
+                  <span style="text-align:right;color:var(--text-dim)">点击切换</span>
+                </div>
+                <div class="mirror-row" onclick="pickMirror(this)">
+                  <div><strong>自定义镜像 / 离线 zip</strong><div style="font-size:11px;color:var(--text-muted)">支持粘贴任意 HTTP 链接</div></div>
+                  <input placeholder="https://your-mirror/ffmpeg.zip" onclick="event.stopPropagation()" style="padding:5px 8px;border-radius:6px;border:1px solid var(--border);background:var(--bg-card);color:var(--text);font-size:11.5px"/>
+                  <span class="badge b-muted">自定义</span>
+                  <span style="text-align:right;color:var(--text-dim)">点击切换</span>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Tab 7: Storage & Custom Data Directory (Updated!) -->
+          <div id="stab-storage" class="hidden">
+            <div class="card">
+              <div class="card-hd">
+                <div>
+                  <div class="card-title">📂 数据存储目录设置</div>
+                  <div class="card-sub">自定义数据库（videoscan.db）、抽帧原图、总览大图、细节精看产物与导出报告的存放位置，避免占用 C 盘空间</div>
+                </div>
+              </div>
+              <div class="field" style="margin-bottom:14px">
+                <label>主数据与缓存根目录（Data Directory）</label>
+                <div style="display:flex;gap:8px">
+                  <input id="dataDirInput" class="mono" value="D:\VideoScan_Data" style="flex:1" />
+                  <button class="btn" onclick="pickMockDataDir()">📁 更改目录…</button>
+                  <button class="btn" onclick="toast('已在 Windows 资源管理器中打开 ' + document.getElementById('dataDirInput').value)">打开目录</button>
+                </div>
+              </div>
+              <div class="form-2" style="margin-bottom:14px">
+                <div class="field">
+                  <label>产物目录组织方式</label>
+                  <select>
+                    <option>按项目分目录存放（推荐：&lt;数据目录&gt;\projects\&lt;项目名&gt;\&lt;视频&gt;）</option>
+                    <option>统一扁平存放（&lt;数据目录&gt;\cache\&lt;视频ID&gt;）</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label>更改存储目录时</label>
+                  <select>
+                    <option>自动迁移已有数据库与分析产物到新目录（推荐）</option>
+                    <option>仅对后续新导入的视频生效</option>
+                  </select>
+                </div>
+              </div>
+              <div style="display:flex;justify-content:flex-end;gap:8px">
+                <button class="btn btn-sm" onclick="toast('已导出全部项目、标签与报告备份压缩包 (videoscan-backup.zip)')">导出数据备份</button>
+                <button class="btn btn-sm btn-primary" onclick="toast('已保存数据存储目录设置：' + document.getElementById('dataDirInput').value)">应用目录设置</button>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-hd">
+                <div class="card-title">💾 磁盘占用统计与清理</div>
+                <button class="btn btn-sm btn-soft" onclick="toast('已清理 142 MB 一阶段原始中间帧，保留总览大图与全部分析报告')">一键清理中间帧</button>
+              </div>
+              <div style="display:flex;height:14px;border-radius:99px;overflow:hidden;gap:2px;margin-bottom:10px">
+                <div style="width:58%;background:var(--accent)" title="抽帧原图 142MB"></div>
+                <div style="width:24%;background:var(--violet)" title="二阶段高清细节帧 58MB"></div>
+                <div style="width:14%;background:var(--amber)" title="总览大图 34MB"></div>
+                <div style="width:4%;background:var(--emerald)" title="SQLite 数据库与报告 9MB"></div>
+              </div>
+              <div class="mono" style="display:flex;flex-wrap:wrap;gap:18px;font-size:12px;color:var(--text-muted)">
+                <span>● 一阶段抽帧原图 142 MB</span>
+                <span>● 二阶段细节帧 58 MB</span>
+                <span>● 合成总览大图 34 MB</span>
+                <span>● 数据库与报告 9 MB</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </div>
+</div>
+
+<!-- Add Provider Modal -->
+<div class="modal-backdrop hidden" id="addProviderModal" onclick="if(event.target===this) closeAddProviderModal()">
+  <div class="modal" style="width:520px">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px">
+      <div class="card-title">🔌 添加新的视觉模型供应商</div>
+      <button class="btn btn-sm" onclick="closeAddProviderModal()">取消</button>
+    </div>
+    <div style="display:flex;flex-direction:column;gap:12px;margin-bottom:18px">
+      <div class="field"><label>供应商名称</label><input id="newProvName" placeholder="例如：SiliconFlow 硅基流动 / DeepSeek / 自建 vLLM" /></div>
+      <div class="field"><label>API Base URL（OpenAI 兼容）</label><input id="newProvUrl" placeholder="https://api.siliconflow.cn/v1" /></div>
+      <div class="field"><label>API Key（本地 Ollama 可留空）</label><input id="newProvKey" type="password" placeholder="sk-..." /></div>
+      <div class="form-2">
+        <div class="field"><label>模型列表（逗号分隔）</label><input id="newProvModels" placeholder="Qwen/Qwen2.5-VL-72B, Qwen/Qwen2.5-VL-7B" /></div>
+        <div class="field"><label>估算单价 (元/百万tok)</label><input id="newProvPrice" type="number" value="8" /></div>
+      </div>
+    </div>
+    <div style="display:flex;justify-content:flex-end;gap:8px">
+      <button class="btn btn-primary" onclick="confirmAddProvider()">保存供应商</button>
+    </div>
+  </div>
+</div>
+
+<!-- Onboarding Modal -->
+<div class="modal-backdrop hidden" id="onboardingModal" onclick="if(event.target===this) closeOnboarding()">
+  <div class="modal">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px">
+      <div class="brand-lockup" style="font-size:16px">✨ 欢迎使用 VideoScan · 3 步快速就绪</div>
+      <button class="btn btn-sm" onclick="closeOnboarding()">跳过</button>
+    </div>
+    <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-bottom:18px">
+      <div class="card" style="margin:0;padding:12px;border-color:var(--emerald);background:var(--emerald-soft)">
+        <div style="font-weight:700;color:var(--emerald)">1. 环境检测 ✓</div>
+        <div style="font-size:11.5px;color:var(--text-muted);margin-top:4px">已发现 FFmpeg 8.1.2；缺失时支持国内源一键安装</div>
+      </div>
+      <div class="card" style="margin:0;padding:12px;border-color:var(--accent);background:var(--accent-soft)">
+        <div style="font-weight:700;color:var(--accent)">2. 接入视觉供应商</div>
+        <div style="font-size:11.5px;color:var(--text-muted);margin-top:4px">添加供应商密钥，自由指派各阶段模型</div>
+      </div>
+      <div class="card" style="margin:0;padding:12px">
+        <div style="font-weight:700">3. 选存储目录导视频</div>
+        <div style="font-size:11.5px;color:var(--text-muted);margin-top:4px">指定非 C 盘数据目录，拖入视频开跑</div>
+      </div>
+    </div>
+    <div class="form-2" style="margin-bottom:18px">
+      <div class="field"><label>数据存储目录</label><input value="D:\VideoScan_Data" /></div>
+      <div class="field"><label>首选视觉供应商 Key</label><input type="password" placeholder="粘贴 API Key（Ollama 可留空）" /></div>
+    </div>
+    <div style="display:flex;justify-content:flex-end;gap:8px">
+      <button class="btn" onclick="toast('连通性测试成功 (520ms)')">测试连接</button>
+      <button class="btn btn-primary" onclick="closeOnboarding(); toast('初始化完成！')">完成并进入工作台</button>
+    </div>
+  </div>
+</div>
+
+<div class="toast" id="toastEl"></div>
+
+<script>
+const VIDEOS = [
+  {
+    id: 'v1', proj: 'kyoto', folder: 'folder_kyoto', starred: true, recent: true,
+    title: '岚山竹林与渡月桥日落慢游', filename: 'kyoto_arashiyama_4k.mp4',
+    duration: 512, res: '3840×2160', status: 'completed', cost: '¥0.09',
+    tags: ['京都', '岚山竹林', '日落', '抹茶甜品', '游船', '旅行Vlog'],
+    ocr: [
+      { t: 58, text: '野宮神社 200m / 渡月橋 450m' },
+      { t: 192, text: '宇治抹茶セット ¥1,280' },
+      { t: 204, text: '本日の和菓子 ¥680' }
+    ],
+    summary: '记录深秋午后从岚山竹林步道一路步行至桂川茶室品尝宇治抹茶，并在渡月桥观赏红叶夕阳与传统屋形船的完整行程。',
+    palettes: [
+      ['#0f3b2e','#2d6a4f','#95d5b2','竹林步道 · 丁达尔晨光'],
+      ['#264653','#2a9d8f','#e9c46a','野宫神社木质路牌'],
+      ['#3d2c2e','#6b705c','#dde5b6','桂川茶室 · 宇治抹茶与蕨饼'],
+      ['#5c374c','#d4a373','#fefae0','立式手写菜单牌 ¥1,280'],
+      ['#7f1d1d','#ea580c','#fde047','渡月桥夕阳 · 屋形船划过'],
+      ['#1e293b','#3b82f6','#f97316','暮色蓝调 · 渡月桥倒影']
+    ]
+  },
+  {
+    id: 'v2', proj: 'kyoto', folder: 'folder_kyoto', starred: true, recent: true,
+    title: '伏见稻荷千本鸟居登山实拍', filename: 'kyoto_fushimi_inari.mp4',
+    duration: 648, res: '3840×2160', status: 'running', cost: '进行中',
+    tags: ['京都', '神社', '鸟居', '人像', '旅行Vlog'],
+    ocr: [{ t: 138, text: '奉納 · 伏見稲荷大社' }],
+    summary: '正在二阶段精看千本鸟居牌匾与半山腰俯瞰京都全景片段...',
+    palettes: [
+      ['#7c2d12','#ea580c','#fed7aa','入口大鸟居人流'],
+      ['#9a3412','#dc2626','#fbbf24','朱红千本鸟居隧道'],
+      ['#451a03','#b45309','#fde68a','祈愿绘马墙特写'],
+      ['#1e3a8a','#f97316','#fef08a','四辻观景台俯瞰市区']
+    ]
+  },
+  {
+    id: 'v3', proj: 'kyoto', folder: 'folder_kyoto', starred: false, recent: true,
+    title: '锦市场夜市街头小吃漫步', filename: 'nishiki_market_night.mp4',
+    duration: 390, res: '1920×1080', status: 'completed', cost: '¥0.06',
+    tags: ['京都', '夜市', '美食', '抹茶甜品', '旅行Vlog'],
+    ocr: [{ t: 210, text: '錦市場 · 宇治抹茶ソフト ¥550' }],
+    summary: '穿梭于灯火通明的锦市场拱廊，先后拍摄章鱼小丸子铁板制作、海鲜刺身摊位及宇治抹茶冰淇淋门店。',
+    palettes: [
+      ['#1e1b4b','#c026d3','#facc15','锦市场霓虹入口'],
+      ['#451a03','#ea580c','#fde047','章鱼烧铁板特写'],
+      ['#064e3b','#10b981','#d1fae5','抹茶冰淇淋店招'],
+      ['#312e81','#f43f5e','#fbcfe8','灯笼人群收尾']
+    ]
+  },
+  {
+    id: 'v4', proj: 'tech', folder: 'folder_demos', starred: false, recent: true,
+    title: 'Tauri 2 桌面架构重构录屏讲解', filename: 'tauri_v2_arch_demo.mkv',
+    duration: 720, res: '2560×1440', status: 'running', cost: '进行中',
+    tags: ['录屏教程', 'Rust', '桌面开发', '代码演示'],
+    ocr: [{ t: 165, text: 'cargo test --offline -> 6 passed' }],
+    summary: '演示 Rust IPC 命令注册、SQLite 并发调度与前端组件状态同步。',
+    palettes: [
+      ['#0f172a','#1e293b','#38bdf8','VS Code Rust 源码结构'],
+      ['#111827','#312e81','#a78bfa','架构流程图白板'],
+      ['#022c22','#065f46','#34d399','终端 Cargo Test 通过'],
+      ['#1e1b4b','#0284c7','#e0f2fe','Tauri 桌面窗口实测']
+    ]
+  },
+  {
+    id: 'v5', proj: 'tech', folder: 'folder_demos', starred: false, recent: true,
+    title: '视觉大模型多图拼图 Prompt 对比评测', filename: 'vlm_grid_benchmark.mp4',
+    duration: 485, res: '2560×1440', status: 'completed', cost: '¥0.05',
+    tags: ['录屏教程', 'AI视觉', '代码演示', '数据图表'],
+    ocr: [{ t: 310, text: '5x5 Grid Accuracy: 94.2%' }],
+    summary: '对比 3×3 / 4×4 / 5×5 拼图分辨率对文字识别率与 Token 成本的影响，展示实测折线图与 JSON 输出效果。',
+    palettes: [
+      ['#0c1222','#1d4ed8','#93c5fd','实验参数表格'],
+      ['#13111c','#6d28d9','#ddd6fe','5×5 大图识别对比'],
+      ['#0f172a','#0f766e','#5eead4','Token 成本折线图'],
+      ['#18181b','#ca8a04','#fef08a','最终推荐配置总结']
+    ]
+  },
+  {
+    id: 'v6', proj: 'archive', folder: 'folder_old', starred: false, recent: false,
+    title: '2021 除夕老家年夜饭与烟花录像', filename: 'family_newyear_2021.mov',
+    duration: 940, res: '1920×1080', status: 'error', cost: '待续跑',
+    tags: ['家庭录像', '烟花', '聚餐', '夜景'],
+    ocr: [],
+    summary: '抽帧与总览大图已生成，模型总览阶段遇 429 限流，可点击断点续跑继续。',
+    palettes: [
+      ['#450a0a','#b91c1c','#fcd34d','客厅年夜饭满桌佳肴'],
+      ['#172554','#f59e0b','#fef08a','院子里点烟花高潮'],
+      ['#1e1b4b','#ec4899','#fde68a','全家举杯拜年合影']
+    ]
+  }
+];
+
+const TIMELINE_ITEMS = [
+  { s: 0, e: 52, type: 'normal', title: '步入岚山竹林小径', desc: '手持沿青石板路缓行，两侧高耸竹海在午后斜阳下投射出清晰光束。' },
+  { s: 52, e: 90, type: 'detail', title: '木质指路牌细节（AI 二次精看）', desc: '高清二次抽帧清晰辨认路牌文字：「野宮神社 200m / 渡月橋 450m」，旁有几位身着浅色和服的游客经过。' },
+  { s: 90, e: 175, type: 'normal', title: '穿过林荫出口抵达桂川河岸', desc: '画面由暗绿竹林豁然开朗转为明亮河景，远山呈现出红黄交错的秋枫层次。' },
+  { s: 175, e: 230, type: 'detail', title: '河畔茶室：宇治抹茶与手写菜单（AI 二次精看）', desc: '桌面特写可见陶瓷黑碗盛装的抹茶与两块黄豆粉蕨饼；高清帧读出立式菜单：「宇治抹茶セット ¥1,280 / 本日の和菓子 ¥680」。' },
+  { s: 230, e: 325, type: 'normal', title: '午后沿渡月桥南岸散步', desc: '夕阳角度逐渐降低，河面泛起金色碎光，镜头平缓扫过桥身木质护栏。' },
+  { s: 325, e: 410, type: 'highlight', title: '⭐ 全片高潮：落日红叶与屋形船穿桥', desc: '金橙色晚霞铺满天空，传统木质屋形船在深蓝法被船夫竹竿推动下穿过桥洞，倒影极为惊艳。' },
+  { s: 410, e: 512, type: 'normal', title: '蓝调时刻渡月桥远景收尾', desc: '天色转入深蓝暮色，沿岸灯笼亮起，固定长镜头定格水面桥影结束。' }
+];
+
+// Reorderable Task Queue State
+let QUEUE_ITEMS = [
+  { id: 'q1', name: 'kyoto_fushimi_inari.mp4', meta: '项目：2025 秋季京都旅行 · 二阶段细节精看 (2/3)', pct: 74, sub: '74% · 剩余约 14s · 3,420 tok', status: 'running', badge: '细节精看中', bCls: 'b-run' },
+  { id: 'q2', name: 'tauri_v2_arch_demo.mkv', meta: '项目：录屏与产品演示 · 自适应抽帧中 (142/280 帧)', pct: 38, sub: '38% · FFmpeg 槽位 #2', status: 'running', badge: '抽帧合成中', bCls: 'b-info' },
+  { id: 'q3', name: 'kyoto_kinkakuji_walk.mp4', meta: '项目：2025 秋季京都旅行 · 等待并发槽位释放', pct: 0, sub: '排队中 · 预计 35s', status: 'queued', badge: '排队等待', bCls: 'b-muted' },
+  { id: 'q4', name: 'family_newyear_2021.mov', meta: '项目：老硬盘家庭录像 · 阶段 2 总览触发 429 限流（大图已存）', pct: 30, sub: '可从阶段 2 断点续跑', status: 'error', badge: '待重试', bCls: 'b-err' }
+];
+
+// Separated Providers State & Stage Model Routing State
+let PROVIDERS = [
+  { id: 'dashscope', name: '阿里云百炼 (DashScope)', url: 'https://dashscope.aliyuncs.com/compatible-mode/v1', key: 'sk-dash-••••••••••••9f2a', price: 12, status: '已连通 540ms', models: ['qwen-vl-plus', 'qwen-vl-max', 'qwen-plus'] },
+  { id: 'openrouter', name: 'OpenRouter', url: 'https://openrouter.ai/api/v1', key: 'sk-or-v1-••••••••••3c1e', price: 18, status: '已连通 810ms', models: ['google/gemini-2.5-flash', 'openai/gpt-4o', 'anthropic/claude-sonnet-4'] },
+  { id: 'ollama', name: 'Ollama (本地私有部署)', url: 'http://127.0.0.1:11434/v1', key: '（本地免 Key）', price: 0, status: '本地就绪 45ms', models: ['qwen2.5vl:7b', 'minicpm-v:8b', 'llama3.2-vision:11b'] }
+];
+
+let STAGE_ROUTING = [
+  { key: 'overview', label: '阶段 1 · 总览大图模型', desc: '看 5×5 总览大图，输出大纲、标签与待细看片段', providerId: 'dashscope', model: 'qwen-vl-plus', detail: 'high' },
+  { key: 'detail', label: '阶段 2 · 细节精看模型', desc: '高分辨率细看局部二次抽帧，辨认文字/物体/动作', providerId: 'dashscope', model: 'qwen-vl-max', detail: 'high' },
+  { key: 'merge', label: '阶段 3 · 描述融合模型', desc: '将二阶段细节润色写回原总览（纯文本即可，极省钱）', providerId: 'dashscope', model: 'qwen-plus', detail: 'text' },
+  { key: 'ask', label: '扩展 · 视频追问模型', desc: '回答用户对视频任意细节的多轮追问', providerId: 'openrouter', model: 'google/gemini-2.5-flash', detail: 'auto' }
+];
+
+const I18N = {
+  zh: {
+    navSearch: '全局搜索', navLibrary: '媒体库', navTags: '标签', navQueue: '任务队列', navPrompts: '提示词', navSettings: '设置',
+    liveQueue: '2 任务运行中', onboardingBtn: '引导', searchPlaceholder: '全局搜索视频、细节描述、画面文字 OCR、标签...',
+    smartViews: '快捷视图', projects: '项目 / 合集', diskFolders: '本地目录树'
+  },
+  en: {
+    navSearch: 'Search', navLibrary: 'Library', navTags: 'Tags', navQueue: 'Queue', navPrompts: 'Prompts', navSettings: 'Settings',
+    liveQueue: '2 Running', onboardingBtn: 'Guide', searchPlaceholder: 'Global search videos, details, OCR text, tags...',
+    smartViews: 'Smart Views', projects: 'Projects', diskFolders: 'Disk Folders'
+  }
+};
+
+let currentLang = 'zh', currentTheme = 'dark', currentNav = 'library', currentProj = 'all';
+let currentVideo = VIDEOS[0], currentTagsSelected = new Set(), tagLogic = 'AND';
+let searchScope = 'all', playerTime = 0, playerPlaying = false, playerSpeed = 4, playerRaf = null, lastTs = 0;
+let videoEditableTags = [...VIDEOS[0].tags];
+
+function fmt(sec) {
+  const s = Math.max(0, Math.floor(sec));
+  return `${String(Math.floor(s/60)).padStart(2,'0')}:${String(s%60).padStart(2,'0')}`;
+}
+function toast(msg) {
+  const el = document.getElementById('toastEl');
+  el.innerHTML = `<span>✨</span><span>${msg}</span>`;
+  el.classList.add('show');
+  clearTimeout(window._t);
+  window._t = setTimeout(() => el.classList.remove('show'), 2800);
+}
+
+function drawSceneCanvas(canvas, palette, timeLabel, subLabel, progress = 0) {
+  const ctx = canvas.getContext('2d');
+  const w = canvas.width, h = canvas.height;
+  const [c1, c2, c3, caption] = palette;
+  const grad = ctx.createLinearGradient(0, 0, w, h);
+  grad.addColorStop(0, c1); grad.addColorStop(0.6, c2); grad.addColorStop(1, c3);
+  ctx.fillStyle = grad; ctx.fillRect(0, 0, w, h);
+
+  ctx.save();
+  ctx.globalAlpha = 0.22; ctx.fillStyle = '#000';
+  ctx.beginPath(); ctx.moveTo(0, h); ctx.lineTo(0, h * 0.62);
+  ctx.quadraticCurveTo(w * 0.28, h * (0.35 + Math.sin(progress * 6) * 0.04), w * 0.52, h * 0.58);
+  ctx.quadraticCurveTo(w * 0.78, h * 0.78, w, h * 0.46);
+  ctx.lineTo(w, h); ctx.closePath(); ctx.fill();
+
+  ctx.globalAlpha = 0.45;
+  const orbX = w * (0.2 + progress * 0.6), orbY = h * (0.28 + Math.sin(progress * Math.PI) * -0.08);
+  const rg = ctx.createRadialGradient(orbX, orbY, 2, orbX, orbY, w * 0.16);
+  rg.addColorStop(0, '#fff'); rg.addColorStop(0.4, c3); rg.addColorStop(1, 'transparent');
+  ctx.fillStyle = rg; ctx.beginPath(); ctx.arc(orbX, orbY, w * 0.16, 0, Math.PI * 2); ctx.fill();
+  ctx.restore();
+
+  ctx.fillStyle = 'rgba(0,0,0,0.48)';
+  ctx.fillRect(0, h - Math.round(h * 0.22), w, Math.round(h * 0.22));
+  ctx.fillStyle = '#ffffff';
+  ctx.font = `600 ${Math.max(11, Math.round(h * 0.068))}px "Microsoft YaHei UI", sans-serif`;
+  ctx.fillText(subLabel || caption, Math.round(w * 0.04), h - Math.round(h * 0.08));
+
+  if (timeLabel) {
+    ctx.fillStyle = 'rgba(0,0,0,0.82)';
+    const bw = Math.round(w * 0.34), bh = Math.round(h * 0.13);
+    ctx.fillRect(8, 8, bw, bh);
+    ctx.fillStyle = '#fde047';
+    ctx.font = `700 ${Math.max(10, Math.round(h * 0.065))}px monospace`;
+    ctx.fillText(timeLabel, 14, 8 + Math.round(bh * 0.72));
+  }
+}
+
+// -------- Navigation --------
+function switchNav(nav) {
+  currentNav = nav;
+  document.querySelectorAll('.rail-item').forEach(b => b.classList.toggle('active', b.dataset.nav === nav));
+  ['search','library','tags','queue','prompts','settings'].forEach(v => {
+    document.getElementById('view-' + v).classList.toggle('hidden', v !== nav);
+  });
+  updateBreadcrumb();
+  if (nav === 'tags') renderTagsView();
+  if (nav === 'queue') { initAnimBoxes(); renderQueueList(); }
+  if (nav === 'search') { renderGlobalSearchResults(); setTimeout(() => document.getElementById('megaSearchInput').focus(), 40); }
+  if (nav === 'settings') { renderProviders(); renderStageRouting(); }
+}
+
+function openGlobalSearchHub() { switchNav('search'); }
+function quickSearch(kw) {
+  document.getElementById('megaSearchInput').value = kw;
+  renderGlobalSearchResults();
+}
+function setSearchScope(sc, btn) {
+  searchScope = sc;
+  document.querySelectorAll('#searchScopeTabs .tag-pill').forEach(b => b.classList.remove('selected'));
+  btn.classList.add('selected');
+  renderGlobalSearchResults();
+}
+
+function renderGlobalSearchResults() {
+  const q = (document.getElementById('megaSearchInput').value || '').trim().toLowerCase();
+  const box = document.getElementById('globalSearchResults');
+  let html = '';
+
+  const videoHits = VIDEOS.filter(v =>
+    !q || v.title.toLowerCase().includes(q) || v.summary.toLowerCase().includes(q) || v.tags.some(t => t.toLowerCase().includes(q))
+  );
+  const ocrHits = [];
+  VIDEOS.forEach(v => (v.ocr || []).forEach(o => {
+    if (!q || o.text.toLowerCase().includes(q) || v.title.toLowerCase().includes(q)) ocrHits.push({ v, ...o });
+  }));
+  const momentHits = TIMELINE_ITEMS.filter(it =>
+    !q || it.title.toLowerCase().includes(q) || it.desc.toLowerCase().includes(q)
+  );
+
+  if (searchScope === 'all' || searchScope === 'ocr') {
+    if (ocrHits.length) {
+      html += `<div class="sub-section-title" style="padding-left:2px">🔤 命中画面文字 OCR（${ocrHits.length}）</div>`;
+      html += ocrHits.map(h => `
+        <div class="search-hit-row" onclick="switchNav('library'); openVideoStudio(VIDEOS.find(x=>x.id==='${h.v.id}')); jumpToTime(${h.t})">
+          <span class="badge b-warn mono">OCR · ${fmt(h.t)}</span>
+          <div><div style="font-weight:700">${h.text}</div><div style="font-size:12px;color:var(--text-muted)">来源视频：${h.v.title}</div></div>
+          <button class="btn btn-sm btn-soft">跳到画面 →</button>
+        </div>`).join('');
+    }
+  }
+  if (searchScope === 'all' || searchScope === 'moment') {
+    if (momentHits.length) {
+      html += `<div class="sub-section-title" style="padding-left:2px">⏱ 命中时间轴片段（${momentHits.length}）</div>`;
+      html += momentHits.slice(0, 4).map(m => `
+        <div class="search-hit-row" onclick="switchNav('library'); openVideoStudio(VIDEOS[0]); jumpToTime(${m.s})">
+          <span class="badge b-run mono">${fmt(m.s)} ~ ${fmt(m.e)}</span>
+          <div><div style="font-weight:700">${m.title}</div><div style="font-size:12px;color:var(--text-muted)">${m.desc}</div></div>
+          <button class="btn btn-sm btn-soft">定位播放 →</button>
+        </div>`).join('');
+    }
+  }
+  if (searchScope === 'all' || searchScope === 'video') {
+    html += `<div class="sub-section-title" style="padding-left:2px">🎬 命中视频档案（${videoHits.length}）</div>`;
+    html += videoHits.map(v => `
+      <div class="search-hit-row" onclick="switchNav('library'); openVideoStudio(VIDEOS.find(x=>x.id==='${v.id}'))">
+        <span class="badge b-info mono">${fmt(v.duration)}</span>
+        <div>
+          <div style="font-weight:700">${v.title}</div>
+          <div style="font-size:12px;color:var(--text-muted)">${v.summary}</div>
+          <div class="tag-row" style="margin-top:5px">${v.tags.map(t => `<span class="tag-pill">#${t}</span>`).join('')}</div>
+        </div>
+        <button class="btn btn-sm">打开档案 →</button>
+      </div>`).join('');
+  }
+  box.innerHTML = html || '<div style="text-align:center;color:var(--text-muted);padding:40px">未找到匹配内容，换个关键词试试</div>';
+}
+
+function updateBreadcrumb() {
+  const bc = document.getElementById('breadcrumb');
+  const map = { search: '全局搜索中心', library: '媒体库', tags: '标签中心', queue: '任务队列', prompts: '提示词工坊', settings: '设置中心' };
+  if (currentNav === 'library' && !document.getElementById('videoStudio').classList.contains('hidden')) {
+    bc.innerHTML = `<span>媒体库</span> / <strong>${currentVideo.title}</strong>`;
+  } else {
+    bc.innerHTML = `<strong>${map[currentNav]}</strong>`;
+  }
+}
+
+function setTheme(mode) {
+  currentTheme = mode;
+  const resolved = mode === 'system' ? (window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark') : mode;
+  document.documentElement.setAttribute('data-theme', resolved);
+  document.getElementById('themeQuickBtn').textContent = resolved === 'dark' ? '🌙 深色' : '☀️ 浅色';
+  document.querySelectorAll('.theme-card').forEach(c => c.classList.toggle('active', c.dataset.topt === mode));
+}
+function cycleTheme() { setTheme(currentTheme === 'dark' ? 'light' : 'dark'); }
+
+function setLang(lang) {
+  currentLang = lang;
+  document.getElementById('langSelect').value = lang;
+  const dict = I18N[lang];
+  document.querySelectorAll('[data-i18n]').forEach(el => {
+    const k = el.getAttribute('data-i18n');
+    if (dict[k]) el.textContent = dict[k];
+  });
+  toast(lang === 'en' ? 'Language switched to English' : '已切换为简体中文');
+}
+function toggleLang() { setLang(currentLang === 'zh' ? 'en' : 'zh'); }
+
+// -------- Library & Video Cards --------
+function selectProject(proj) {
+  currentProj = proj;
+  document.querySelectorAll('#projectSidebar .tree-item').forEach(el => el.classList.toggle('active', el.dataset.proj === proj));
+  const titles = {
+    all: ['全部视频', '默认提示词：通用视频整理'], starred: ['精选收藏', '2 个精选视频'], recent: ['最近完成', '按分析时间倒序'],
+    kyoto: ['2025 秋季京都旅行', '绑定提示词：旅行 / Vlog 回忆录'], tech: ['录屏与产品演示', '绑定提示词：录屏 / 教程精析'],
+    archive: ['老硬盘家庭录像', '绑定提示词：通用视频整理'], folder_kyoto: ['目录 · D:\\Footage\\Kyoto', '本地目录同步视图'],
+    folder_demos: ['目录 · E:\\Demos\\2026', '本地目录同步视图'], folder_old: ['目录 · F:\\OldDrive\\2021', '本地目录同步视图']
+  };
+  const [t, sub] = titles[proj] || ['全部视频', ''];
+  document.getElementById('projHeaderTitle').textContent = t;
+  document.getElementById('projPromptBadge').textContent = sub;
+  closeVideoStudio();
+  renderVideoGrid('libraryVideoGrid', VIDEOS.filter(v => proj === 'all' || (proj === 'starred' && v.starred) || (proj === 'recent' && v.recent) || v.proj === proj || v.folder === proj));
+}
+
+function renderVideoGrid(containerId, list) {
+  const box = document.getElementById(containerId);
+  box.innerHTML = '';
+  list.forEach(v => {
+    const card = document.createElement('div');
+    card.className = 'vcard';
+    const badgeCls = v.status === 'completed' ? 'b-ok' : v.status === 'running' ? 'b-run' : 'b-err';
+    const badgeTxt = v.status === 'completed' ? '分析完成' : v.status === 'running' ? '处理中' : '待续跑';
+    card.innerHTML = `
+      <div class="vcard-thumb">
+        <canvas width="360" height="202"></canvas>
+        <span class="scrub-hint">↔ 左右移动快速刷帧预览</span>
+        <span class="duration-chip mono">${fmt(v.duration)}</span>
+        <div class="scrub-bar"><div class="scrub-fill"></div></div>
+      </div>
+      <div class="vcard-body">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:6px">
+          <div class="vcard-title">${v.title}</div>
+          <span class="badge ${badgeCls}">${badgeTxt}</span>
+        </div>
+        <div class="vcard-desc">${v.summary}</div>
+        <div class="vcard-foot">
+          <div class="tag-row">${v.tags.slice(0,3).map(t => `<span class="tag-pill">#${t}</span>`).join('')}</div>
+          <span class="mono" style="font-size:11px;color:var(--text-dim)">${v.cost}</span>
+        </div>
+      </div>`;
+    const thumb = card.querySelector('.vcard-thumb'), cvs = card.querySelector('canvas'),
+          fill = card.querySelector('.scrub-fill'), durChip = card.querySelector('.duration-chip');
+    drawSceneCanvas(cvs, v.palettes[0], null, v.palettes[0][3], 0.15);
+    thumb.addEventListener('mousemove', e => {
+      const r = thumb.getBoundingClientRect();
+      const ratio = Math.max(0, Math.min(0.999, (e.clientX - r.left) / r.width));
+      const idx = Math.floor(ratio * v.palettes.length);
+      fill.style.width = `${(ratio*100).toFixed(1)}%`;
+      durChip.textContent = `${fmt(ratio * v.duration)} / ${fmt(v.duration)}`;
+      drawSceneCanvas(cvs, v.palettes[idx], null, v.palettes[idx][3], ratio);
+    });
+    thumb.addEventListener('mouseleave', () => {
+      fill.style.width = '0%'; durChip.textContent = fmt(v.duration);
+      drawSceneCanvas(cvs, v.palettes[0], null, v.palettes[0][3], 0.15);
+    });
+    card.addEventListener('click', () => openVideoStudio(v));
+    box.appendChild(card);
+  });
+}
+
+// -------- Single Video Studio --------
+function openVideoStudio(v) {
+  currentVideo = v; videoEditableTags = [...v.tags];
+  document.getElementById('libraryBrowser').classList.add('hidden');
+  document.getElementById('videoStudio').classList.remove('hidden');
+  document.getElementById('studioTitle').textContent = v.title;
+  document.getElementById('studioMeta').textContent = `${v.filename} · ${fmt(v.duration)} · ${v.res} · ${v.cost}`;
+  playerTime = 0; stopPlay(); switchVideoMode('timeline');
+  buildTimelineUI(); renderEditableTags(); selectPipeStep(1); renderGallery('all'); drawPlayerFrame(); updateBreadcrumb();
+}
+function closeVideoStudio() {
+  stopPlay();
+  document.getElementById('videoStudio').classList.add('hidden');
+  document.getElementById('libraryBrowser').classList.remove('hidden');
+  updateBreadcrumb();
+}
+function switchVideoMode(mode) {
+  document.querySelectorAll('.mode-tab[data-vmode]').forEach(b => b.classList.toggle('active', b.dataset.vmode === mode));
+  ['timeline','overview','process','gallery','ask'].forEach(m => document.getElementById('vmode-' + m).classList.toggle('hidden', m !== mode));
+}
+function togglePlayerLayout() {
+  const el = document.getElementById('playerLayout');
+  el.classList.toggle('bottom');
+  document.getElementById('layoutToggleBtn').textContent = el.classList.contains('bottom') ? '切换为：时间轴在视频右侧' : '切换为：时间轴在视频下方';
+}
+function buildTimelineUI() {
+  const kinds = ['cold','normal','hot','normal','hot','hot','normal','hot','hot','normal','cold','normal'];
+  document.getElementById('heatTrack').innerHTML = kinds.map(k => `<div style="flex:1;background:${k==='hot'?'#ef4444':k==='normal'?'#38bdf8':'#334155'};opacity:${k==='hot'?0.9:0.65}"></div>`).join('');
+  const total = currentVideo.duration;
+  document.getElementById('markerTrack').innerHTML = TIMELINE_ITEMS.filter(it => it.type !== 'normal').map(it => {
+    const left = (it.s / total * 100).toFixed(2), width = Math.max(2, (it.e - it.s) / total * 100).toFixed(2);
+    return `<div class="seg-block ${it.type==='highlight'?'hl':'dt'}" style="left:${left}%;width:${width}%" onclick="event.stopPropagation(); jumpToTime(${it.s})"></div>`;
+  }).join('');
+  document.getElementById('timelineFeed').innerHTML = TIMELINE_ITEMS.map((it, i) => `
+    <div class="tl-card" id="tlcard-${i}" onclick="jumpToTime(${it.s})">
+      <div class="tl-card-top">
+        <span class="mono" style="color:var(--amber);font-weight:700;font-size:12px">${fmt(it.s)} ~ ${fmt(it.e)}</span>
+        ${it.type==='highlight'?'<span class="badge b-warn">⭐ 精彩高潮</span>':it.type==='detail'?'<span class="badge b-run">🔍 二阶段精看</span>':'<span class="badge b-muted">时间段</span>'}
+      </div>
+      <div style="font-weight:700;font-size:13px;margin-bottom:3px">${it.title}</div>
+      <div style="font-size:12px;color:var(--text-muted)">${it.desc}</div>
+    </div>`).join('');
+}
+function drawPlayerFrame() {
+  const cvs = document.getElementById('playerCanvas'), total = currentVideo.duration;
+  const ratio = Math.max(0, Math.min(0.999, playerTime / total));
+  const pal = currentVideo.palettes[Math.floor(ratio * currentVideo.palettes.length)];
+  drawSceneCanvas(cvs, pal, null, pal[3], ratio);
+  document.getElementById('hudTimeBadge').textContent = `${fmt(playerTime)} / ${fmt(total)}`;
+  document.getElementById('trackCursorText').textContent = fmt(playerTime);
+  document.getElementById('playhead').style.left = `${(ratio * 100).toFixed(2)}%`;
+  let activeIdx = 0;
+  TIMELINE_ITEMS.forEach((it, idx) => { if (playerTime >= it.s && playerTime <= it.e) activeIdx = idx; });
+  document.getElementById('hudSceneBadge').textContent = `当前场景：${TIMELINE_ITEMS[activeIdx].title}`;
+  document.querySelectorAll('.tl-card').forEach((el, idx) => el.classList.toggle('active', idx === activeIdx));
+}
+function jumpToTime(sec) { switchVideoMode('timeline'); playerTime = Math.max(0, Math.min(currentVideo.duration, sec)); drawPlayerFrame(); if (!playerPlaying) togglePlay(); }
+function seekRel(d) { playerTime = Math.max(0, Math.min(currentVideo.duration, playerTime + d)); drawPlayerFrame(); }
+function handleTimelineClick(e) { const r = e.currentTarget.getBoundingClientRect(); playerTime = Math.max(0, Math.min(1, (e.clientX - r.left)/r.width)) * currentVideo.duration; drawPlayerFrame(); }
+function togglePlay() {
+  if (playerPlaying) { stopPlay(); return; }
+  playerPlaying = true; document.getElementById('playPauseBtn').textContent = '⏸ 暂停'; lastTs = performance.now();
+  const loop = (now) => { if (!playerPlaying) return; playerTime += ((now - lastTs)/1000) * playerSpeed; lastTs = now; if (playerTime >= currentVideo.duration) playerTime = 0; drawPlayerFrame(); playerRaf = requestAnimationFrame(loop); };
+  playerRaf = requestAnimationFrame(loop);
+}
+function stopPlay() { playerPlaying = false; if (playerRaf) cancelAnimationFrame(playerRaf); const b = document.getElementById('playPauseBtn'); if (b) b.textContent = '▶ 播放'; }
+
+function renderEditableTags() {
+  document.getElementById('editableTagList').innerHTML = videoEditableTags.map((t, i) =>
+    `<span class="tag-pill selected">#${t} <span style="opacity:0.7;margin-left:3px" onclick="videoEditableTags.splice(${i},1);renderEditableTags()">×</span></span>`
+  ).join('');
+}
+function addVideoTag() {
+  const inp = document.getElementById('newTagInput'), val = inp.value.trim();
+  if (val && !videoEditableTags.includes(val)) { videoEditableTags.push(val); inp.value = ''; renderEditableTags(); toast(`已添加标签 #${val}`); }
+}
+
+function selectPipeStep(step) {
+  document.querySelectorAll('.pipe-node').forEach(n => n.classList.toggle('active', Number(n.dataset.pstep) === step));
+  const box = document.getElementById('pipeStepDetail');
+  if (step === 1) {
+    box.innerHTML = `<div class="card"><div class="card-hd"><div class="card-title">STEP 1 产物：合成总览大图（5×5 网格 · JPEG Q70）</div><span class="badge b-ok">候选 50 帧 → 淘汰模糊/过暗 9 帧 → 最终 25 帧</span></div><div style="display:grid;grid-template-columns:repeat(5,1fr);gap:6px;background:#090b10;padding:10px;border-radius:10px" id="mockSheetGrid"></div></div>`;
+    const g = document.getElementById('mockSheetGrid');
+    for (let i = 0; i < 10; i++) {
+      const c = document.createElement('canvas'); c.width = 240; c.height = 135; c.style.width = '100%'; c.style.borderRadius = '4px';
+      drawSceneCanvas(c, currentVideo.palettes[i % currentVideo.palettes.length], `${fmt(i*48)} / ${fmt(currentVideo.duration)}`, `#${String(i+1).padStart(2,'0')} ${i%3===1?'HOT':'NORMAL'}`, i/10);
+      g.appendChild(c);
+    }
+  } else if (step === 2) {
+    box.innerHTML = `<div class="compare-2"><div class="card"><div class="card-hd"><div class="card-title">输入：总览提示词</div></div><div class="code-box">Model: qwen-vl-plus | Images: 1 contact sheet\n请结合总览大图输出总体描述、标签、精彩片段与 detail_segments...</div></div><div class="card"><div class="card-hd"><div class="card-title">输出：原始 JSON</div></div><div class="code-box">{\n  "title": "岚山竹林与渡月桥日落慢游",\n  "detail_segments": [\n    {"start_sec": 52, "end_sec": 90, "label": "木质路牌"},\n    {"start_sec": 175, "end_sec": 230, "label": "茶室桌面与菜单"}\n  ]\n}</div></div></div>`;
+  } else if (step === 3) {
+    box.innerHTML = `<div class="card"><div class="card-hd"><div class="card-title">STEP 3：待细看片段清单</div><button class="btn btn-sm btn-primary" onclick="toast('已重跑选中片段')">仅重跑选中片段</button></div><div style="display:flex;flex-direction:column;gap:8px"><div class="search-hit-row" onclick="jumpToTime(52)"><span class="badge b-warn mono">00:52 ~ 01:30</span><div><strong>木质指路牌细节</strong> · 路牌小字看不清</div><button class="btn btn-sm">跳到画面</button></div><div class="search-hit-row" onclick="jumpToTime(175)"><span class="badge b-warn mono">02:55 ~ 03:50</span><div><strong>河畔茶室桌面与菜单牌</strong> · 含手写价格与茶点细节</div><button class="btn btn-sm">跳到画面</button></div></div></div>`;
+  } else if (step === 4) {
+    box.innerHTML = `<div class="card"><div class="card-hd"><div class="card-title">STEP 4：二次高密度抽帧（2.0 fps → 优选 8 张清晰帧）→ 精看输出</div></div><div class="prose">• OCR：「宇治抹茶セット ¥1,280」「本日の和菓子 ¥680」\n• 细节：黑色粗陶茶碗内盛有浓密泡沫宇治抹茶（枫叶拉花），两块撒满黄豆粉的透明蕨饼。</div></div>`;
+  } else {
+    box.innerHTML = `<div class="compare-2"><div class="card"><div class="card-hd"><div class="card-title">第一阶段：初版总览描述</div></div><div class="prose">开场手持沿岚山竹林步道前行，路边出现一块木质路牌。中段进入一家河畔茶室休息，桌上有抹茶和点心以及一块小菜单牌。后段在渡月桥欣赏日落与河上的小船。</div></div><div class="card" style="border-color:rgba(16,185,129,0.45)"><div class="card-hd"><div class="card-title" style="color:var(--emerald)">最终版：融入细节（绿底为二阶段新增）</div></div><div class="prose">开场手持沿岚山竹林步道前行，阳光穿过翠竹形成<span class="diff-add">丁达尔光束</span>，木质路牌<span class="diff-add">清晰标示「野宮神社 200m / 渡月橋 450m」</span>。中段进入河畔茶室，桌上摆放<span class="diff-add">陶瓷黑碗宇治抹茶（枫叶拉花）与黄豆粉蕨饼</span>，立式手写菜单写有<span class="diff-add">「宇治抹茶セット ¥1,280 / 本日の和菓子 ¥680」</span>。后段在渡月桥迎来红叶夕阳，一艘<span class="diff-add">传统木质屋形船由深蓝法被船夫撑竹竿划过桥洞</span>。</div></div></div>`;
+  }
+}
+
+function renderGallery(filter, btn) {
+  if (btn) { btn.parentElement.querySelectorAll('.tag-pill').forEach(b => b.classList.remove('selected')); btn.classList.add('selected'); }
+  const frames = [
+    { idx: 1, t: 12, kind: 'normal', sharp: 84.2, p: 0 }, { idx: 2, t: 58, kind: 'detail', sharp: 128.5, p: 1 },
+    { idx: 3, t: 88, kind: 'hot', sharp: 96.4, p: 0 }, { idx: 4, t: 112, kind: 'rejected', sharp: 4.1, note: '运动模糊', p: 1 },
+    { idx: 5, t: 185, kind: 'detail', sharp: 142.0, p: 2 }, { idx: 6, t: 198, kind: 'detail', sharp: 151.3, p: 3 },
+    { idx: 7, t: 215, kind: 'rejected', sharp: 6.2, note: '过暗', p: 2 }, { idx: 8, t: 334, kind: 'hot', sharp: 112.8, p: 4 },
+    { idx: 9, t: 356, kind: 'hot', sharp: 124.1, p: 4 }, { idx: 10, t: 378, kind: 'detail', sharp: 138.9, p: 4 },
+    { idx: 11, t: 445, kind: 'hot', sharp: 91.0, p: 5 }, { idx: 12, t: 492, kind: 'rejected', sharp: 5.0, note: '画面过平', p: 5 }
+  ].filter(f => filter === 'all' || f.kind === filter);
+  const g = document.getElementById('galleryGrid'); g.innerHTML = '';
+  frames.forEach(f => {
+    const el = document.createElement('div'); el.className = `fcard ${f.kind==='rejected'?'rejected':''}`;
+    el.innerHTML = `<canvas width="260" height="146"></canvas><div class="fcard-meta"><div style="display:flex;justify-content:space-between;align-items:center"><strong class="mono">#${String(f.idx).padStart(2,'0')} ${fmt(f.t)}</strong><span class="badge ${f.kind==='hot'?'b-err':f.kind==='detail'?'b-run':f.kind==='rejected'?'b-muted':'b-info'}">${f.note||f.kind}</span></div><div style="display:flex;justify-content:space-between;align-items:center;margin-top:5px;color:var(--text-dim)"><span>清晰度 ${f.sharp}</span><button class="btn btn-sm" style="padding:1px 6px;font-size:10.5px" onclick="event.stopPropagation(); toast('已设为视频封面')">设为封面</button></div></div>`;
+    drawSceneCanvas(el.querySelector('canvas'), currentVideo.palettes[f.p % currentVideo.palettes.length], null, currentVideo.palettes[f.p % currentVideo.palettes.length][3], f.t / currentVideo.duration);
+    el.onclick = () => jumpToTime(f.t); g.appendChild(el);
+  });
+}
+
+function askQuestion(q) { document.getElementById('chatInput').value = q; sendChat(); }
+function sendChat() {
+  const inp = document.getElementById('chatInput'), q = inp.value.trim(); if (!q) return; inp.value = '';
+  const box = document.getElementById('chatMessages'); box.innerHTML += `<div class="msg user">${q}</div>`;
+  const ans = q.includes('船')
+    ? `传统木质屋形船在 <button class="cite-btn" onclick="jumpToTime(328)">▶ 05:28</button> 从渡月桥桥洞驶出至 <button class="cite-btn" onclick="jumpToTime(398)">▶ 06:38</button>。`
+    : `在 <button class="cite-btn" onclick="jumpToTime(192)">▶ 03:12</button> 茶室立式手写菜单清楚写着「宇治抹茶セット ¥1,280」与「本日の和菓子 ¥680」。`;
+  setTimeout(() => { box.innerHTML += `<div class="msg ai">${ans}</div>`; box.scrollTop = box.scrollHeight; }, 280);
+}
+
+// -------- Tags Explorer --------
+function renderTagsView() {
+  const projScope = document.getElementById('tagProjFilter').value;
+  const scoped = VIDEOS.filter(v => projScope === 'all' || v.proj === projScope);
+  const tagCounts = new Map();
+  scoped.forEach(v => v.tags.forEach(t => tagCounts.set(t, (tagCounts.get(t)||0) + 1)));
+  document.getElementById('tagCloudBox').innerHTML = Array.from(tagCounts.entries()).sort((a,b)=>b[1]-a[1])
+    .map(([t, c]) => `<button class="tag-pill ${currentTagsSelected.has(t)?'selected':''}" onclick="toggleTagSelect('${t}')">#${t} <span class="mono" style="opacity:0.7">${c}</span></button>`).join('');
+  document.getElementById('selectedTagCount').textContent = currentTagsSelected.size;
+  const hits = scoped.filter(v => {
+    if (!currentTagsSelected.size) return true;
+    const arr = Array.from(currentTagsSelected);
+    return tagLogic === 'AND' ? arr.every(t => v.tags.includes(t)) : arr.some(t => v.tags.includes(t));
+  });
+  document.getElementById('tagHitCount').textContent = hits.length;
+  renderVideoGrid('tagResultGrid', hits);
+}
+function toggleTagSelect(t) { currentTagsSelected.has(t) ? currentTagsSelected.delete(t) : currentTagsSelected.add(t); renderTagsView(); }
+function setTagLogic(l) { tagLogic = l; document.getElementById('matchAndBtn').classList.toggle('active', l==='AND'); document.getElementById('matchOrBtn').classList.toggle('active', l==='OR'); renderTagsView(); }
+function clearTagFilter() { currentTagsSelected.clear(); renderTagsView(); }
+
+// -------- Reorderable Task Queue (Up / Down / Top!) --------
+function renderQueueList() {
+  const box = document.getElementById('queueListBox');
+  box.innerHTML = QUEUE_ITEMS.map((item, idx) => `
+    <div class="q-item">
+      <div class="q-rank" title="队列顺位 #${idx + 1}">
+        <span>⋮⋮</span>
+        <span class="mono">#${idx + 1}</span>
+      </div>
+      <div>
+        <div style="font-weight:700">${item.name}</div>
+        <div style="font-size:11.5px;color:var(--text-muted)">${item.meta}</div>
+      </div>
+      <div>
+        <div class="prog-track"><div class="prog-bar" style="width:${item.pct}%;${item.status==='error'?'background:var(--rose)':''}"></div></div>
+        <div class="mono" style="font-size:11px;color:${item.status==='error'?'var(--rose)':'var(--text-muted)'};margin-top:4px">${item.sub}</div>
+      </div>
+      <div><span class="badge ${item.bCls}">${item.badge}</span></div>
+      <div style="display:flex;gap:5px;justify-content:flex-end">
+        <button class="btn btn-sm" title="上移一位" ${idx === 0 ? 'disabled' : ''} onclick="moveQueueItem(${idx}, -1)">↑ 上移</button>
+        <button class="btn btn-sm" title="下移一位" ${idx === QUEUE_ITEMS.length - 1 ? 'disabled' : ''} onclick="moveQueueItem(${idx}, 1)">↓ 下移</button>
+        ${item.status === 'error'
+          ? `<button class="btn btn-sm btn-soft" onclick="toast('已从阶段 2 断点续跑 ${item.name}')">续跑</button>`
+          : `<button class="btn btn-sm" onclick="toast('已暂停 ${item.name}')">暂停</button>`
+        }
+      </div>
+    </div>
+  `).join('');
+}
+
+function moveQueueItem(idx, delta) {
+  const target = idx + delta;
+  if (target < 0 || target >= QUEUE_ITEMS.length) return;
+  const [moved] = QUEUE_ITEMS.splice(idx, 1);
+  QUEUE_ITEMS.splice(target, 0, moved);
+  renderQueueList();
+  toast(`已将「${moved.name}」${delta < 0 ? '上移' : '下移'}至队列第 #${target + 1} 位`);
+}
+
+// -------- Processing Animations --------
+function initAnimBoxes() {
+  const strip = document.getElementById('animFilmStrip'), sheet = document.getElementById('animMiniSheet');
+  if (strip.children.length === 0) {
+    const colors = ['#0ea5e9','#f59e0b','#ef4444','#10b981','#8b5cf6','#ec4899','#14b8a6','#f97316'];
+    strip.innerHTML = colors.map((c,i) => `<div class="film-cell" id="fc-${i}" style="background:${c}28"></div>`).join('');
+    sheet.innerHTML = Array.from({length:12}).map((_,i) => `<div class="sheet-mini-cell" id="sc-${i}" style="background:#1e293b"></div>`).join('');
+  }
+}
+let animTimers = [];
+function startDemoAnim() {
+  animTimers.forEach(clearTimeout); animTimers = []; initAnimBoxes();
+  const colors = ['#0ea5e9','#f59e0b','#ef4444','#10b981','#8b5cf6','#ec4899','#14b8a6','#f97316'];
+  const [b1,b2,b3,b4] = [1,2,3,4].map(i=>document.getElementById('animBox'+i));
+  const [a1,a2,a3] = [1,2,3].map(i=>document.getElementById('arr'+i));
+  [b1,b2,b3,b4].forEach(b => b.className = 'anim-box'); [a1,a2,a3].forEach(a => a.className = 'flow-arrow');
+  document.getElementById('animReticle').style.display = 'none';
+  document.getElementById('animStreamOut').textContent = '等待进入融合阶段...';
+  document.getElementById('animTagPop').textContent = '';
+
+  b1.classList.add('lit');
+  document.getElementById('animPhaseBadge').textContent = '阶段 1/4 · 自适应激光扫帧';
+  colors.forEach((c, i) => {
+    const cell = document.getElementById('fc-'+i); cell.classList.remove('pop'); cell.style.background = '#1e293b';
+    animTimers.push(setTimeout(() => { cell.style.background = `linear-gradient(135deg,${c},#0f172a)`; cell.classList.add('pop'); document.getElementById('animCount1').textContent = `${i+1}/8 帧`; }, i * 170));
+  });
+  animTimers.push(setTimeout(() => {
+    a1.classList.add('active'); b2.classList.add('lit');
+    document.getElementById('animPhaseBadge').textContent = '阶段 2/4 · 拼合总览大图 & 送视觉模型';
+    for (let i=0;i<12;i++) { const sc = document.getElementById('sc-'+i); sc.style.background='#1e293b'; animTimers.push(setTimeout(() => sc.style.background=`linear-gradient(135deg,${colors[i%colors.length]},#111827)`, i*65)); }
+  }, 1550));
+  animTimers.push(setTimeout(() => {
+    a2.classList.add('active'); b3.classList.add('lit-v'); document.getElementById('animReticle').style.display = 'block';
+    document.getElementById('animPhaseBadge').textContent = '阶段 3/4 · AI 聚焦放大 & 二次密抽精看';
+    document.getElementById('animFocusHint').textContent = '识别文字：「奉納 · 伏見稲荷大社」';
+  }, 2950));
+  animTimers.push(setTimeout(() => {
+    a3.classList.add('active'); b4.classList.add('lit-g');
+    document.getElementById('animPhaseBadge').textContent = '阶段 4/4 · 细节融合写回终版报告';
+    const text = '穿过入口大鸟居后步入密集朱红千本鸟居隧道，高清复查清晰辨认立柱刻字「奉納 · 伏見稲荷大社」与半山腰夕阳下的京都全景。';
+    const out = document.getElementById('animStreamOut'); out.textContent = ''; let idx = 0;
+    const tick = () => { if (idx <= text.length) { out.textContent = text.slice(0, idx); idx += 2; animTimers.push(setTimeout(tick, 32)); } else { document.getElementById('animPhaseBadge').textContent = '✓ 全流程演示完成'; document.getElementById('animTagPop').textContent = '+ 新增标签：#千本鸟居 #伏见稻荷 #奉纳刻字'; } };
+    tick();
+  }, 4500));
+}
+
+// -------- Settings: Separated Providers & Stage Routing + Storage Dir --------
+function switchSettingsTab(tab) {
+  document.querySelectorAll('.snav-item').forEach(b => b.classList.toggle('active', b.dataset.stab === tab));
+  ['general','providers','routing','picker','concurrency','deps','storage'].forEach(t => {
+    document.getElementById('stab-' + t).classList.toggle('hidden', t !== tab);
+  });
+  if (tab === 'providers') renderProviders();
+  if (tab === 'routing') renderStageRouting();
+}
+
+function renderProviders() {
+  const box = document.getElementById('providerListBox');
+  box.innerHTML = PROVIDERS.map((p, idx) => `
+    <div class="provider-card">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
+        <div style="display:flex;align-items:center;gap:10px">
+          <strong style="font-size:14px">${p.name}</strong>
+          <span class="badge b-ok">${p.status}</span>
+          <span class="mono" style="font-size:11.5px;color:var(--text-dim)">参考单价 ¥${p.price}/百万tok</span>
+        </div>
+        <div style="display:flex;gap:6px">
+          <button class="btn btn-sm btn-soft" onclick="toast('${p.name} 连通性测试通过！')">测试连接</button>
+          <button class="btn btn-sm btn-danger" ${PROVIDERS.length<=1?'disabled':''} onclick="removeProvider(${idx})">删除</button>
+        </div>
+      </div>
+      <div class="form-2" style="margin-bottom:10px">
+        <div class="field"><label>API Base URL</label><input class="mono" value="${p.url}" /></div>
+        <div class="field"><label>API Key</label><input value="${p.key}" /></div>
+      </div>
+      <div>
+        <div style="font-size:11.5px;color:var(--text-muted);margin-bottom:5px">已配置模型列表（供「阶段模型分配」选用）：</div>
+        <div class="tag-row">
+          ${p.models.map(m => `<span class="tag-pill selected mono">${m}</span>`).join('')}
+          <button class="tag-pill" onclick="quickAddModel(${idx})">+ 添加模型</button>
+        </div>
+      </div>
+    </div>
+  `).join('');
+}
+
+function openAddProviderModal() { document.getElementById('addProviderModal').classList.remove('hidden'); }
+function closeAddProviderModal() { document.getElementById('addProviderModal').classList.add('hidden'); }
+function confirmAddProvider() {
+  const name = document.getElementById('newProvName').value.trim() || 'SiliconFlow 硅基流动';
+  const url = document.getElementById('newProvUrl').value.trim() || 'https://api.siliconflow.cn/v1';
+  const key = document.getElementById('newProvKey').value.trim() ? 'sk-••••••••' : '（未填 Key）';
+  const models = (document.getElementById('newProvModels').value.trim() || 'Qwen/Qwen2.5-VL-72B-Instruct, Qwen/Qwen2.5-VL-7B-Instruct').split(',').map(s=>s.trim()).filter(Boolean);
+  const price = Number(document.getElementById('newProvPrice').value) || 8;
+  PROVIDERS.push({ id: 'p_' + Date.now(), name, url, key, price, status: '未测试', models });
+  closeAddProviderModal();
+  renderProviders();
+  renderStageRouting();
+  toast(`已添加供应商「${name}」，现在可在「阶段模型分配」中选用！`);
+}
+function removeProvider(idx) {
+  const [rem] = PROVIDERS.splice(idx, 1);
+  renderProviders(); renderStageRouting();
+  toast(`已移除供应商「${rem.name}」`);
+}
+function quickAddModel(idx) {
+  const m = prompt('输入该供应商下的模型 ID（例如 gpt-4.1-mini）：');
+  if (m && m.trim()) { PROVIDERS[idx].models.push(m.trim()); renderProviders(); renderStageRouting(); }
+}
+
+function renderStageRouting() {
+  const box = document.getElementById('stageRoutingBox');
+  box.innerHTML = STAGE_ROUTING.map((st, idx) => {
+    const prov = PROVIDERS.find(p => p.id === st.providerId) || PROVIDERS[0];
+    return `
+      <div class="stage-route-row">
+        <div>
+          <div style="font-weight:700;font-size:13px">${st.label}</div>
+          <div style="font-size:11px;color:var(--text-muted)">${st.desc}</div>
+        </div>
+        <div class="field">
+          <label>选择供应商</label>
+          <select onchange="changeStageProvider(${idx}, this.value)">
+            ${PROVIDERS.map(p => `<option value="${p.id}" ${p.id===prov.id?'selected':''}>${p.name}</option>`).join('')}
+          </select>
+        </div>
+        <div class="field">
+          <label>选择模型</label>
+          <select onchange="STAGE_ROUTING[${idx}].model=this.value; toast('${st.label} 已切换为 '+this.value)">
+            ${prov.models.map(m => `<option value="${m}" ${m===st.model?'selected':''}>${m}</option>`).join('')}
+          </select>
+        </div>
+        <div class="field">
+          <label>${st.key==='merge'?'融合模式':'图像清晰度'}</label>
+          ${st.key==='merge'
+            ? `<select><option>LLM 润色融合</option><option>零费用直拼</option></select>`
+            : `<select><option ${st.detail==='high'?'selected':''}>high (高)</option><option ${st.detail==='auto'?'selected':''}>auto</option><option>low (省)</option></select>`}
+        </div>
+      </div>`;
+  }).join('');
+}
+
+function changeStageProvider(idx, provId) {
+  const prov = PROVIDERS.find(p => p.id === provId) || PROVIDERS[0];
+  STAGE_ROUTING[idx].providerId = prov.id;
+  STAGE_ROUTING[idx].model = prov.models[0] || '';
+  renderStageRouting();
+  toast(`${STAGE_ROUTING[idx].label} 已切换供应商为「${prov.name}」`);
+}
+
+function pickMockDataDir() {
+  const dirs = ['D:\\VideoScan_Data', 'E:\\MediaArchive\\VideoScan', 'F:\\NAS_Sync\\VideoScan_Vault'];
+  const cur = document.getElementById('dataDirInput').value;
+  const next = dirs[(dirs.indexOf(cur) + 1) % dirs.length];
+  document.getElementById('dataDirInput').value = next;
+  toast(`已选择新存储目录：${next}`);
+}
+
+function updateEstimator(mins) {
+  const m = Number(mins || 10), fps = Number(document.getElementById('estMode').value);
+  const cap = Number(document.getElementById('estCap').value) || 9999, perSheet = Number(document.getElementById('estGrid').value);
+  const frames = Math.min(cap, m * 60 * fps), sheets = Math.ceil(frames / perSheet);
+  const tokens = sheets * 1400 + 2200, cost = (tokens / 1000000 * 12).toFixed(3);
+  document.getElementById('estResult').textContent = `预计抽取 ${frames} 帧 · 合成 ${sheets} 张总览大图 · 约 ${tokens} tokens (¥${cost})`;
+}
+function pickMirror(row) {
+  document.querySelectorAll('.mirror-row').forEach(r => { r.classList.remove('active'); r.lastElementChild.textContent = '点击切换'; r.lastElementChild.style.color = 'var(--text-dim)'; });
+  row.classList.add('active'); row.lastElementChild.textContent = '当前选中'; row.lastElementChild.style.color = 'var(--accent)';
+}
+function runMirrorSpeedTest() {
+  const pings = document.querySelectorAll('.mirror-ping');
+  pings.forEach(p => { p.textContent = '测速中...'; p.className = 'badge b-info mirror-ping'; });
+  setTimeout(() => {
+    pings[0].textContent = '0.9s · 最快'; pings[0].className = 'badge b-ok mirror-ping';
+    pings[1].textContent = '2.4s · 可用'; pings[1].className = 'badge b-ok mirror-ping';
+    pings[2].textContent = '5.8s · 可用'; pings[2].className = 'badge b-warn mirror-ping';
+    toast('测速完成：推荐 gh-proxy.com 国内加速源 (0.9s)');
+  }, 850);
+}
+function simulateFfmpegInstall() {
+  const wrap = document.getElementById('installProgWrap'), bar = document.getElementById('installProgBar'),
+        pct = document.getElementById('installProgPct'), txt = document.getElementById('installProgText');
+  wrap.classList.remove('hidden'); let p = 0;
+  const step = setInterval(() => {
+    p += 14;
+    if (p < 88) { bar.style.width = p+'%'; pct.textContent = p+'%'; txt.textContent = `正在从 gh-proxy.com 下载 ffmpeg-master-win64-gpl.zip (${(p*0.92).toFixed(1)} MB)...`; }
+    else if (p < 100) { bar.style.width = '94%'; pct.textContent = '94%'; txt.textContent = '正在校验并解压至应用私有目录...'; }
+    else { clearInterval(step); bar.style.width = '100%'; pct.textContent = '100%'; txt.textContent = '✓ FFmpeg 8.1.2 与 FFprobe 安装完成并生效！'; toast('FFmpeg 一键安装完成！'); }
+  }, 220);
+}
+
+function openOnboarding() { document.getElementById('onboardingModal').classList.remove('hidden'); }
+function closeOnboarding() { document.getElementById('onboardingModal').classList.add('hidden'); }
+
+window.addEventListener('keydown', e => {
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); openGlobalSearchHub(); }
+  if (e.code === 'Space' && !['INPUT','TEXTAREA'].includes(document.activeElement.tagName) && !document.getElementById('videoStudio').classList.contains('hidden')) { e.preventDefault(); togglePlay(); }
+});
+
+renderVideoGrid('libraryVideoGrid', VIDEOS);
+renderQueueList();
+renderProviders();
+renderStageRouting();
+updateBreadcrumb();
+updateEstimator(10);
+</script>
+</body>
+</html>
