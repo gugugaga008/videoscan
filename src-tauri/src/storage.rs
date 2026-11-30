@@ -753,10 +753,10 @@ fn rebase_database(conn: &Connection, old: &Path, new: &Path, physical: &Path) -
         if !entry.file_type().is_file() {
             continue;
         }
-        if matches!(
-            file_name(entry.path()).as_str(),
-            "selected.json" | "report.json"
-        ) {
+        let name = file_name(entry.path());
+        if matches!(name.as_str(), "selected.json" | "report.json")
+            || (name.starts_with("seg_") && name.ends_with(".json"))
+        {
             let mut value: serde_json::Value = serde_json::from_slice(&fs::read(entry.path())?)
                 .with_context(|| format!("报告 JSON 无效：{}", entry.path().display()))?;
             rebase_json(&mut value, old, new);

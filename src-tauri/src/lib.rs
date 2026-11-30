@@ -1,4 +1,9 @@
 pub mod bitmap_font;
+pub mod runtime;
+pub mod queue_manager;
+pub mod ffmpeg_installer;
+pub mod clip_exporter;
+pub mod ask_video;
 pub mod frame_picker;
 pub mod models;
 pub mod pipeline;

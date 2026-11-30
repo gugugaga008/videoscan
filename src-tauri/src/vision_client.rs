@@ -1,14 +1,20 @@
-//! OpenAI-compatible Vision LLM client supporting cloud & local endpoints
-//! (OpenAI, OpenRouter, DashScope/Qwen-VL, SiliconFlow, Ollama, custom).
+//! OpenAI-compatible multi-provider client with per-request routing, retry and cancellation.
 
-use crate::models::{ModelEndpoint, TokenUsage};
+use crate::models::{
+    ModelEndpoint, ProviderConfig, ResolvedModelRoute, StageModelRoute, TokenUsage,
+};
+use crate::runtime;
 use anyhow::{anyhow, Context, Result};
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue, RETRY_AFTER};
+use serde::Serialize;
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::fs;
+use std::net::IpAddr;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -18,48 +24,265 @@ pub struct VisionCallResult {
     pub usage: TokenUsage,
     pub elapsed_ms: u64,
     pub model_used: String,
+    pub estimated_cost_rmb: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct VisionRequestOptions {
+    pub headers: BTreeMap<String, String>,
+    /// Additional attempts after the initial request, clamped to the settings contract (0..=5).
+    pub max_retries: u32,
+    pub retry_base_delay_ms: u64,
+    pub price_per_million_rmb: f64,
+}
+
+impl Default for VisionRequestOptions {
+    fn default() -> Self {
+        Self {
+            headers: BTreeMap::new(),
+            max_retries: 3,
+            retry_base_delay_ms: 1000,
+            price_per_million_rmb: 0.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectionTestResult {
+    pub ok: bool,
+    pub latency_ms: u64,
+    pub model: String,
+    pub message: String,
+}
+
+/// Resolve only by provider ID and that provider's model list. A missing/disabled provider
+/// is an error rather than silently billing a different provider.
+pub fn resolve_route(
+    providers: &[ProviderConfig],
+    route: &StageModelRoute,
+) -> Result<ResolvedModelRoute> {
+    let provider = providers
+        .iter()
+        .find(|provider| provider.id == route.provider_id)
+        .ok_or_else(|| anyhow!("未找到模型供应商: {}", route.provider_id))?;
+    if !provider.enabled {
+        return Err(anyhow!("供应商「{}」已停用", provider.name));
+    }
+    validate_base_url(&provider.base_url)?;
+    let model = route.model.trim();
+    if model.is_empty() {
+        return Err(anyhow!("请为供应商「{}」选择模型", provider.name));
+    }
+    if !provider.models.is_empty() && !provider.models.iter().any(|item| item == model) {
+        return Err(anyhow!(
+            "供应商「{}」的模型列表中不存在 {}",
+            provider.name,
+            model
+        ));
+    }
+    Ok(ResolvedModelRoute {
+        provider: provider.clone(),
+        endpoint: ModelEndpoint {
+            provider_name: provider.name.clone(),
+            base_url: provider.base_url.clone(),
+            api_key: provider.api_key.clone(),
+            model: model.into(),
+            image_detail: route.image_detail.clone(),
+            temperature: route.temperature,
+            max_tokens: route.max_tokens,
+            timeout_sec: provider.timeout_sec,
+        },
+        price_per_million_rmb: provider.price_per_million_rmb.max(0.0),
+    })
+}
+
+fn validate_base_url(base_url: &str) -> Result<reqwest::Url> {
+    let url = reqwest::Url::parse(base_url.trim()).context("模型 API Base URL 无效")?;
+    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+        return Err(anyhow!("模型 API Base URL 必须为 HTTP/HTTPS 地址"));
+    }
+    Ok(url)
 }
 
 fn chat_completions_url(base_url: &str) -> String {
     let trimmed = base_url.trim().trim_end_matches('/');
     if trimmed.ends_with("/chat/completions") {
-        trimmed.to_string()
+        trimmed.into()
     } else {
-        format!("{}/chat/completions", trimmed)
+        format!("{trimmed}/chat/completions")
     }
+}
+
+fn models_url(base_url: &str) -> String {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    let root = trimmed.strip_suffix("/chat/completions").unwrap_or(trimmed);
+    if root.ends_with("/models") {
+        root.into()
+    } else {
+        format!("{root}/models")
+    }
+}
+
+fn is_loopback_url(url: &reqwest::Url) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    host.eq_ignore_ascii_case("localhost")
+        || host.eq_ignore_ascii_case("localhost.")
+        || host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .parse::<IpAddr>()
+            .map(|address| address.is_loopback())
+            .unwrap_or(false)
+}
+
+fn client_for(base_url: &str, timeout_sec: u64) -> Result<reqwest::Client> {
+    let url = validate_base_url(base_url)?;
+    let mut builder =
+        reqwest::Client::builder().timeout(Duration::from_secs(timeout_sec.clamp(1, 600)));
+    if is_loopback_url(&url) {
+        builder = builder.no_proxy();
+    }
+    Ok(builder.build()?)
+}
+
+fn request_headers(api_key: &str, custom: &BTreeMap<String, String>) -> Result<HeaderMap> {
+    let mut headers = HeaderMap::new();
+    if !api_key.trim().is_empty() {
+        headers.insert(
+            reqwest::header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {}", api_key.trim()))
+                .context("API Key 含无效字符")?,
+        );
+    }
+    for (name, value) in custom {
+        headers.insert(
+            HeaderName::from_bytes(name.as_bytes()).context("自定义 HTTP Header 名称无效")?,
+            HeaderValue::from_str(value)
+                .with_context(|| format!("自定义 HTTP Header 值无效: {name}"))?,
+        );
+    }
+    Ok(headers)
 }
 
 fn encode_image_data_url(path: &Path, max_width: u32, jpeg_quality: u8) -> Result<String> {
     if max_width == 0 {
-        let bytes = fs::read(path)
-            .with_context(|| format!("读取图片失败: {}", path.display()))?;
+        let bytes = fs::read(path).with_context(|| format!("读取图片失败: {}", path.display()))?;
+        // Validate the artifact before billing a model for an invalid image.
+        image::load_from_memory(&bytes)
+            .with_context(|| format!("图片产物无效: {}", path.display()))?;
         let mime = match path
             .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| e.to_ascii_lowercase())
+            .and_then(|ext| ext.to_str())
+            .map(|ext| ext.to_ascii_lowercase())
             .as_deref()
         {
             Some("png") => "image/png",
-            Some("webp") => "image/webp",
             _ => "image/jpeg",
         };
-        return Ok(format!("data:{};base64,{}", mime, BASE64.encode(bytes)));
+        return Ok(format!("data:{mime};base64,{}", BASE64.encode(bytes)));
     }
-
-    let img = image::open(path)
-        .with_context(|| format!("解码图片失败: {}", path.display()))?;
-    let rgb = img.to_rgb8();
-    let (w, h) = rgb.dimensions();
-    let final_img = if w > max_width {
-        let nh = ((h as f64 * max_width as f64 / w as f64) as u32).max(1);
-        image::imageops::resize(&rgb, max_width, nh, FilterType::Lanczos3)
+    let rgb = image::open(path)
+        .with_context(|| format!("解码图片失败: {}", path.display()))?
+        .to_rgb8();
+    let (width, height) = rgb.dimensions();
+    let final_img = if width > max_width {
+        let new_height = ((height as f64 * max_width as f64 / width as f64) as u32).max(1);
+        image::imageops::resize(&rgb, max_width, new_height, FilterType::Lanczos3)
     } else {
         rgb
     };
     let mut buf = Vec::new();
-    let mut enc = JpegEncoder::new_with_quality(&mut buf, jpeg_quality.clamp(40, 100));
-    enc.encode_image(&final_img)?;
+    JpegEncoder::new_with_quality(&mut buf, jpeg_quality.clamp(40, 100))
+        .encode_image(&final_img)?;
     Ok(format!("data:image/jpeg;base64,{}", BASE64.encode(buf)))
+}
+
+/// Each attempt owns the HTTP permit through response-body reading. Cancellation drops
+/// both send() and the body future. Backoff holds neither of the queue's channel locks.
+async fn request_json(
+    client: &reqwest::Client,
+    url: &str,
+    api_key: &str,
+    body: Option<&Value>,
+    options: &VisionRequestOptions,
+) -> Result<Value> {
+    let headers = request_headers(api_key, &options.headers)?;
+    let token = runtime::token();
+    let retries = options.max_retries.min(5);
+    for attempt in 0..=retries {
+        runtime::check_cancelled()?;
+        let mut retry_after = None;
+        let result = {
+            let _permit = runtime::acquire_vlm().await?;
+            let mut request = if let Some(body) = body {
+                client.post(url).json(body)
+            } else {
+                client.get(url)
+            };
+            request = request.headers(headers.clone());
+            tokio::select! {
+                biased;
+                _ = token.cancelled() => return Err(anyhow!("任务已取消")),
+                result = async {
+                    let response = request.send().await?;
+                    let status = response.status();
+                    retry_after = response.headers().get(RETRY_AFTER)
+                        .and_then(|value| value.to_str().ok()).and_then(|value| value.parse::<u64>().ok());
+                    let text = response.text().await?;
+                    Ok::<_, reqwest::Error>((status, text))
+                } => result,
+            }
+        };
+        let error = match result {
+            Ok((status, text)) if status.is_success() => {
+                return serde_json::from_str(&text).with_context(|| {
+                    format!(
+                        "解析模型返回 JSON 失败: {}",
+                        text.chars().take(300).collect::<String>()
+                    )
+                });
+            }
+            Ok((status, text)) => {
+                let error = anyhow!(
+                    "模型接口返回 HTTP {}：{}",
+                    status.as_u16(),
+                    text.chars().take(600).collect::<String>()
+                );
+                if !(status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error()) {
+                    return Err(error);
+                }
+                error
+            }
+            Err(error) => {
+                // A timeout can occur while receiving headers or the body. Authentication,
+                // invalid headers and normal connection errors do not get replayed.
+                if !error.is_timeout() {
+                    return Err(error).context("请求模型接口失败");
+                }
+                anyhow!("请求模型接口超时: {}", error)
+            }
+        };
+        if attempt == retries {
+            return Err(error);
+        }
+        let delay = options
+            .retry_base_delay_ms
+            .max(1)
+            .saturating_mul(1u64 << attempt)
+            .min(60_000);
+        let delay = retry_after
+            .map(|seconds| seconds.saturating_mul(1000).min(60_000))
+            .unwrap_or(delay);
+        tokio::select! {
+            biased;
+            _ = token.cancelled() => return Err(anyhow!("任务已取消")),
+            _ = tokio::time::sleep(Duration::from_millis(delay)) => {}
+        }
+    }
+    unreachable!("bounded retry loop returns on final attempt")
 }
 
 pub async fn call_vision_model(
@@ -70,140 +293,205 @@ pub async fn call_vision_model(
     resize_max_width: u32,
     jpeg_quality: u8,
 ) -> Result<VisionCallResult> {
-    if endpoint.base_url.trim().is_empty() {
-        return Err(anyhow!("请先在设置中填写视觉模型的 API Base URL"));
-    }
+    call_vision_model_with_options(
+        endpoint,
+        system_prompt,
+        user_prompt,
+        image_paths,
+        resize_max_width,
+        jpeg_quality,
+        &VisionRequestOptions::default(),
+    )
+    .await
+}
+
+pub async fn call_vision_model_with_options(
+    endpoint: &ModelEndpoint,
+    system_prompt: &str,
+    user_prompt: &str,
+    image_paths: &[String],
+    resize_max_width: u32,
+    jpeg_quality: u8,
+    options: &VisionRequestOptions,
+) -> Result<VisionCallResult> {
+    runtime::check_cancelled()?;
     if endpoint.model.trim().is_empty() {
         return Err(anyhow!("请先在设置中填写视觉模型名称 (model)"));
     }
-
+    let client = client_for(&endpoint.base_url, endpoint.timeout_sec)?;
     let t0 = Instant::now();
-    let url = chat_completions_url(&endpoint.base_url);
-
-    let mut content_parts: Vec<Value> = Vec::with_capacity(image_paths.len() + 1);
-    content_parts.push(json!({
-        "type": "text",
-        "text": user_prompt
-    }));
-
+    let image_paths = image_paths.to_vec();
+    let token = runtime::token();
+    let worker_token = token.clone();
+    let encoded = tokio::task::spawn_blocking(move || {
+        image_paths
+            .iter()
+            .map(|path| {
+                if worker_token.is_cancelled() {
+                    return Err(anyhow!("任务已取消"));
+                }
+                encode_image_data_url(Path::new(path), resize_max_width, jpeg_quality)
+            })
+            .collect::<Result<Vec<_>>>()
+    });
+    let images = tokio::select! {
+        biased;
+        _ = token.cancelled() => return Err(anyhow!("任务已取消")),
+        result = encoded => result.context("编码图片任务失败")??,
+    };
     let detail_mode = match endpoint.image_detail.as_str() {
         "low" => "low",
         "auto" => "auto",
         _ => "high",
     };
-
-    for img_path in image_paths {
-        let data_url = encode_image_data_url(Path::new(img_path), resize_max_width, jpeg_quality)?;
-        content_parts.push(json!({
-            "type": "image_url",
-            "image_url": {
-                "url": data_url,
-                "detail": detail_mode
-            }
-        }));
+    let mut content_parts = vec![json!({ "type": "text", "text": user_prompt })];
+    for data_url in images {
+        content_parts.push(
+            json!({ "type": "image_url", "image_url": { "url": data_url, "detail": detail_mode } }),
+        );
     }
-
     let mut messages = Vec::new();
     if !system_prompt.trim().is_empty() {
-        messages.push(json!({
-            "role": "system",
-            "content": system_prompt
-        }));
+        messages.push(json!({ "role": "system", "content": system_prompt }));
     }
-    messages.push(json!({
-        "role": "user",
-        "content": content_parts
-    }));
-
-    let body = json!({
-        "model": endpoint.model.trim(),
-        "messages": messages,
-        "temperature": endpoint.temperature,
-        "max_tokens": endpoint.max_tokens,
-    });
-
-    let mut client_builder = reqwest::Client::builder()
-        .timeout(Duration::from_secs(endpoint.timeout_sec.clamp(20, 600)));
-    if url.contains("://127.0.0.1") || url.contains("://localhost") {
-        client_builder = client_builder.no_proxy();
-    }
-    let client = client_builder.build()?;
-
-    let mut req = client
-        .post(&url)
-        .header("Content-Type", "application/json")
-        .json(&body);
-
-    if !endpoint.api_key.trim().is_empty() {
-        req = req.header("Authorization", format!("Bearer {}", endpoint.api_key.trim()));
-    }
-
-    let resp = req
-        .send()
-        .await
-        .with_context(|| format!("请求视觉模型接口失败 ({})", url))?;
-
-    let status = resp.status();
-    let raw_text = resp.text().await.unwrap_or_default();
-
-    if !status.is_success() {
-        let snippet: String = raw_text.chars().take(600).collect();
-        return Err(anyhow!("模型接口返回 HTTP {}：{}", status.as_u16(), snippet));
-    }
-
-    let parsed: Value = serde_json::from_str(&raw_text)
-        .with_context(|| format!("解析模型返回 JSON 失败: {}", &raw_text.chars().take(300).collect::<String>()))?;
-
-    let message_content = parsed
+    // Text-only merge and connectivity probes also work with providers rejecting array content.
+    let user_content = if content_parts.len() == 1 {
+        Value::String(user_prompt.into())
+    } else {
+        Value::Array(content_parts)
+    };
+    messages.push(json!({ "role": "user", "content": user_content }));
+    let body = json!({ "model": endpoint.model.trim(), "messages": messages,
+        "temperature": endpoint.temperature, "max_tokens": endpoint.max_tokens });
+    let parsed = request_json(
+        &client,
+        &chat_completions_url(&endpoint.base_url),
+        &endpoint.api_key,
+        Some(&body),
+        options,
+    )
+    .await?;
+    let content = parsed
         .pointer("/choices/0/message/content")
         .ok_or_else(|| anyhow!("模型返回中缺少 choices[0].message.content"))?;
-
-    let content_text = if let Some(s) = message_content.as_str() {
-        s.to_string()
-    } else if let Some(arr) = message_content.as_array() {
-        arr.iter()
-            .filter_map(|item| item.get("text").and_then(|t| t.as_str()))
+    let content = if let Some(text) = content.as_str() {
+        text.into()
+    } else if let Some(parts) = content.as_array() {
+        parts
+            .iter()
+            .filter_map(|part| part.get("text").and_then(Value::as_str))
             .collect::<Vec<_>>()
             .join("\n")
     } else {
-        message_content.to_string()
+        return Err(anyhow!("模型返回的 message.content 不是有效文本"));
     };
-
-    let usage = TokenUsage {
-        prompt_tokens: parsed
-            .pointer("/usage/prompt_tokens")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0),
-        completion_tokens: parsed
-            .pointer("/usage/completion_tokens")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0),
-        total_tokens: parsed
-            .pointer("/usage/total_tokens")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0),
-    };
-
-    let model_used = parsed
-        .get("model")
-        .and_then(|v| v.as_str())
-        .unwrap_or(endpoint.model.trim())
-        .to_string();
-
+    if content.trim().is_empty() {
+        return Err(anyhow!("模型返回空文本，未保存为已完成结果"));
+    }
+    let prompt_tokens = parsed
+        .pointer("/usage/prompt_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let completion_tokens = parsed
+        .pointer("/usage/completion_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let total_tokens = parsed
+        .pointer("/usage/total_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(prompt_tokens.saturating_add(completion_tokens));
     Ok(VisionCallResult {
-        content: content_text,
-        usage,
+        content,
+        usage: TokenUsage {
+            prompt_tokens,
+            completion_tokens,
+            total_tokens,
+        },
         elapsed_ms: t0.elapsed().as_millis() as u64,
-        model_used,
+        model_used: parsed
+            .get("model")
+            .and_then(Value::as_str)
+            .unwrap_or(endpoint.model.trim())
+            .into(),
+        estimated_cost_rmb: total_tokens as f64 * options.price_per_million_rmb.max(0.0)
+            / 1_000_000.0,
+    })
+}
+
+pub async fn fetch_provider_models(provider: &ProviderConfig) -> Result<Vec<String>> {
+    let client = client_for(&provider.base_url, provider.timeout_sec)?;
+    let options = VisionRequestOptions {
+        headers: provider.headers.clone(),
+        ..Default::default()
+    };
+    let response = request_json(
+        &client,
+        &models_url(&provider.base_url),
+        &provider.api_key,
+        None,
+        &options,
+    )
+    .await?;
+    let data = response
+        .get("data")
+        .and_then(Value::as_array)
+        .ok_or_else(|| anyhow!("模型列表响应缺少 data 数组"))?;
+    let mut models: Vec<_> = data
+        .iter()
+        .filter_map(|model| model.get("id").and_then(Value::as_str))
+        .filter(|id| !id.trim().is_empty())
+        .map(str::to_string)
+        .collect();
+    models.sort();
+    models.dedup();
+    Ok(models)
+}
+
+pub async fn test_provider_connection(
+    provider: &ProviderConfig,
+    model: Option<&str>,
+) -> Result<ConnectionTestResult> {
+    let model = model
+        .filter(|model| !model.trim().is_empty())
+        .or_else(|| provider.models.first().map(String::as_str))
+        .ok_or_else(|| anyhow!("请先选择要测试的模型或拉取模型列表"))?;
+    let route = StageModelRoute {
+        provider_id: provider.id.clone(),
+        model: model.into(),
+        max_tokens: 32,
+        ..Default::default()
+    };
+    let mut resolved = resolve_route(std::slice::from_ref(provider), &route)?;
+    resolved.endpoint.timeout_sec = provider.timeout_sec.clamp(1, 30);
+    let options = VisionRequestOptions {
+        headers: provider.headers.clone(),
+        price_per_million_rmb: provider.price_per_million_rmb,
+        ..Default::default()
+    };
+    let result = call_vision_model_with_options(
+        &resolved.endpoint,
+        "You are a connectivity test.",
+        "Reply with OK only.",
+        &[],
+        0,
+        85,
+        &options,
+    )
+    .await?;
+    Ok(ConnectionTestResult {
+        ok: true,
+        latency_ms: result.elapsed_ms,
+        model: result.model_used,
+        message: result.content.trim().chars().take(80).collect(),
     })
 }
 
 pub async fn test_model_endpoint(endpoint: &ModelEndpoint) -> Result<String> {
-    let mut probe_ep = endpoint.clone();
-    probe_ep.max_tokens = 32;
-    probe_ep.timeout_sec = 30;
-    let res = call_vision_model(
-        &probe_ep,
+    let mut probe = endpoint.clone();
+    probe.max_tokens = 32;
+    probe.timeout_sec = probe.timeout_sec.clamp(1, 30);
+    let result = call_vision_model(
+        &probe,
         "You are a connectivity test.",
         "Reply with OK only.",
         &[],
@@ -213,67 +501,310 @@ pub async fn test_model_endpoint(endpoint: &ModelEndpoint) -> Result<String> {
     .await?;
     Ok(format!(
         "连接成功 · 模型 {} · 延迟 {}ms · 回复: {}",
-        res.model_used,
-        res.elapsed_ms,
-        res.content.trim().chars().take(40).collect::<String>()
+        result.model_used,
+        result.elapsed_ms,
+        result.content.trim().chars().take(40).collect::<String>()
     ))
 }
 
-/// Robustly extract a JSON object from an LLM response (handles ```json fences or raw braces).
+/// Extract a JSON object from a raw or fenced model reply.
 pub fn extract_json_value(text: &str) -> Option<Value> {
     let trimmed = text.trim();
-    if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
-        if v.is_object() {
-            return Some(v);
+    if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
+        if value.is_object() {
+            return Some(value);
         }
     }
-
-    // Check ```json ... ``` or ``` ... ```
-    if let Some(start_fence) = trimmed.find("```") {
-        let rest = &trimmed[start_fence + 3..];
-        let body_start = rest.find('\n').map(|i| i + 1).unwrap_or(0);
-        let body = &rest[body_start..];
-        if let Some(end_fence) = body.rfind("```") {
-            let candidate = body[..end_fence].trim();
-            if let Ok(v) = serde_json::from_str::<Value>(candidate) {
-                if v.is_object() {
-                    return Some(v);
+    if let Some(start) = trimmed.find("```") {
+        let rest = &trimmed[start + 3..];
+        let body = &rest[rest.find('\n').map(|idx| idx + 1).unwrap_or(0)..];
+        if let Some(end) = body.rfind("```") {
+            if let Ok(value) = serde_json::from_str::<Value>(body[..end].trim()) {
+                if value.is_object() {
+                    return Some(value);
                 }
             }
         }
     }
-
-    // Fallback: slice from first '{' to last '}'
     if let (Some(first), Some(last)) = (trimmed.find('{'), trimmed.rfind('}')) {
         if last > first {
-            let candidate = &trimmed[first..=last];
-            if let Ok(v) = serde_json::from_str::<Value>(candidate) {
-                if v.is_object() {
-                    return Some(v);
+            if let Ok(value) = serde_json::from_str::<Value>(&trimmed[first..=last]) {
+                if value.is_object() {
+                    return Some(value);
                 }
             }
         }
     }
-
     None
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::sync::Semaphore;
+    use tokio_util::sync::CancellationToken;
+
+    async fn read_request(socket: &mut TcpStream) -> String {
+        let mut bytes = Vec::new();
+        loop {
+            let mut chunk = [0u8; 4096];
+            let count = socket.read(&mut chunk).await.unwrap();
+            if count == 0 {
+                break;
+            }
+            bytes.extend_from_slice(&chunk[..count]);
+            if let Some(end) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
+                let headers = String::from_utf8_lossy(&bytes[..end]);
+                let length = headers
+                    .lines()
+                    .filter_map(|line| line.split_once(':'))
+                    .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                    .and_then(|(_, value)| value.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                if bytes.len() >= end + 4 + length {
+                    break;
+                }
+            }
+        }
+        String::from_utf8(bytes).unwrap()
+    }
+
+    async fn respond(socket: &mut TcpStream, status: u16, value: Value) {
+        let body = value.to_string();
+        socket.write_all(format!("HTTP/1.1 {status} Test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+    }
+
+    fn ok_response() -> Value {
+        json!({ "model": "vision", "choices": [{ "message": { "content": "OK" } }],
+            "usage": { "prompt_tokens": 9, "completion_tokens": 1 } })
+    }
+
+    fn context() -> runtime::RuntimeContext {
+        runtime::RuntimeContext {
+            token: CancellationToken::new(),
+            extract_slots: Arc::new(Semaphore::new(1)),
+            vlm_slots: Arc::new(Semaphore::new(1)),
+            extract_active: Arc::new(AtomicUsize::new(0)),
+            vlm_active: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    #[tokio::test]
+    async fn retries_headers_model_list_and_connection_test() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut times = Vec::new();
+            for index in 0..6 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                times.push(Instant::now());
+                let request = read_request(&mut socket).await;
+                assert!(request.to_ascii_lowercase().contains("x-test: custom"));
+                if index == 3 {
+                    assert!(request.starts_with("GET /v1/models "));
+                    respond(&mut socket, 200, json!({ "data": [{ "id": "vision" }, { "id": "vision" }, { "id": "text" }] })).await;
+                } else {
+                    let status = match index {
+                        0 => 429,
+                        1 => 503,
+                        5 => 400,
+                        _ => 200,
+                    };
+                    respond(
+                        &mut socket,
+                        status,
+                        if status == 200 {
+                            ok_response()
+                        } else {
+                            json!({ "error": "retry test" })
+                        },
+                    )
+                    .await;
+                }
+            }
+            assert!(times[1].duration_since(times[0]) >= Duration::from_millis(15));
+            assert!(times[2].duration_since(times[1]) >= Duration::from_millis(35));
+        });
+        let endpoint = ModelEndpoint {
+            base_url: format!("http://{address}/v1"),
+            model: "vision".into(),
+            ..Default::default()
+        };
+        let headers = BTreeMap::from([("X-Test".into(), "custom".into())]);
+        let options = VisionRequestOptions {
+            headers: headers.clone(),
+            max_retries: 2,
+            retry_base_delay_ms: 20,
+            price_per_million_rmb: 20.0,
+        };
+        let result = call_vision_model_with_options(&endpoint, "", "test", &[], 0, 80, &options)
+            .await
+            .unwrap();
+        assert_eq!(result.usage.total_tokens, 10);
+        assert_eq!(result.content, "OK");
+        assert!((result.estimated_cost_rmb - 0.0002).abs() < 0.000001);
+        let provider = ProviderConfig {
+            id: "test".into(),
+            base_url: endpoint.base_url.clone(),
+            models: vec!["vision".into()],
+            headers,
+            ..Default::default()
+        };
+        assert_eq!(
+            fetch_provider_models(&provider).await.unwrap(),
+            vec!["text", "vision"]
+        );
+        assert!(
+            test_provider_connection(&provider, Some("vision"))
+                .await
+                .unwrap()
+                .ok
+        );
+        let error = call_vision_model_with_options(&endpoint, "", "test", &[], 0, 80, &options)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("400")); // Permanent errors get no retry.
+        tokio::time::timeout(Duration::from_secs(3), server)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancellation_drops_a_stalled_response_body_and_releases_http_slot() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            read_request(&mut socket).await;
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100000\r\n\r\n{").await.unwrap();
+            ready_tx.send(()).unwrap();
+            let mut buffer = [0u8; 1];
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(3), socket.read(&mut buffer))
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                0
+            );
+        });
+        let endpoint = ModelEndpoint {
+            base_url: format!("http://{address}/v1"),
+            model: "vision".into(),
+            ..Default::default()
+        };
+        let context = context();
+        let observed = context.clone();
+        let request = runtime::scope(
+            context,
+            call_vision_model(&endpoint, "", "test", &[], 0, 80),
+        );
+        let cancel = async {
+            ready_rx.await.unwrap();
+            assert_eq!(observed.vlm_active.load(Ordering::SeqCst), 1);
+            assert_eq!(observed.extract_active.load(Ordering::SeqCst), 0);
+            observed.token.cancel();
+        };
+        let (result, _) = tokio::time::timeout(Duration::from_secs(4), async {
+            tokio::join!(request, cancel)
+        })
+        .await
+        .unwrap();
+        assert!(result.unwrap_err().to_string().contains("取消"));
+        assert_eq!(observed.vlm_active.load(Ordering::SeqCst), 0);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn timeout_is_retried_and_backoff_can_be_cancelled() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut first, _) = listener.accept().await.unwrap();
+            read_request(&mut first).await; // Keep first open past the configured timeout.
+            let (mut second, _) = listener.accept().await.unwrap();
+            read_request(&mut second).await;
+            respond(&mut second, 200, ok_response()).await;
+            drop(first);
+        });
+        let endpoint = ModelEndpoint {
+            base_url: format!("http://{address}/v1"),
+            model: "vision".into(),
+            timeout_sec: 1,
+            ..Default::default()
+        };
+        let options = VisionRequestOptions {
+            max_retries: 1,
+            retry_base_delay_ms: 1,
+            ..Default::default()
+        };
+        let result = tokio::time::timeout(
+            Duration::from_secs(4),
+            call_vision_model_with_options(&endpoint, "", "test", &[], 0, 80, &options),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(result.content, "OK");
+        server.await.unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            read_request(&mut socket).await;
+            respond(&mut socket, 429, json!({ "error": "quota" })).await;
+            ready_tx.send(()).unwrap();
+        });
+        let endpoint = ModelEndpoint {
+            base_url: format!("http://{address}/v1"),
+            ..endpoint
+        };
+        let context = context();
+        let observed = context.clone();
+        let options = VisionRequestOptions {
+            max_retries: 5,
+            retry_base_delay_ms: 60_000,
+            ..Default::default()
+        };
+        let request = runtime::scope(
+            context,
+            call_vision_model_with_options(&endpoint, "", "test", &[], 0, 80, &options),
+        );
+        let cancel = async {
+            ready_rx.await.unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(observed.vlm_active.load(Ordering::SeqCst), 0);
+            observed.token.cancel();
+        };
+        let (result, _) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(request, cancel)
+        })
+        .await
+        .unwrap();
+        assert!(result.unwrap_err().to_string().contains("取消"));
+        server.await.unwrap();
+    }
 
     #[test]
     fn test_extract_json_fenced() {
         let raw = "好的，结果如下：\n```json\n{\"title\": \"测试\", \"tags\": [\"a\"]}\n```\n希望有帮助。";
-        let v = extract_json_value(raw).unwrap();
-        assert_eq!(v["title"], "测试");
+        assert_eq!(extract_json_value(raw).unwrap()["title"], "测试");
     }
 
     #[test]
     fn test_extract_json_raw() {
-        let raw = "Result: {\"overall_summary\": \"hello\"} end";
-        let v = extract_json_value(raw).unwrap();
-        assert_eq!(v["overall_summary"], "hello");
+        assert_eq!(
+            extract_json_value("Result: {\"overall_summary\": \"hello\"} end").unwrap()
+                ["overall_summary"],
+            "hello"
+        );
     }
 
     #[test]
@@ -286,5 +817,60 @@ mod tests {
             chat_completions_url("https://api.openai.com/v1/chat/completions"),
             "https://api.openai.com/v1/chat/completions"
         );
+        assert_eq!(
+            models_url("https://api.openai.com/v1/chat/completions/"),
+            "https://api.openai.com/v1/models"
+        );
+        for url in [
+            "http://localhost:1234/v1",
+            "http://127.0.0.1:1234/v1",
+            "http://[::1]:1234/v1",
+        ] {
+            assert!(is_loopback_url(&reqwest::Url::parse(url).unwrap()));
+        }
+        for url in [
+            "https://localhost.example.com/v1",
+            "https://127.0.0.1.example.com/v1",
+            "https://example.com/localhost",
+        ] {
+            assert!(!is_loopback_url(&reqwest::Url::parse(url).unwrap()));
+        }
+    }
+
+    #[test]
+    fn routes_are_provider_specific_and_cost_uses_provider_price() {
+        let provider = ProviderConfig {
+            id: "local".into(),
+            name: "local".into(),
+            base_url: "http://localhost:1000/v1".into(),
+            models: vec!["vision".into()],
+            price_per_million_rmb: 8.0,
+            ..Default::default()
+        };
+        let route = StageModelRoute {
+            provider_id: "local".into(),
+            model: "vision".into(),
+            ..Default::default()
+        };
+        let result = resolve_route(std::slice::from_ref(&provider), &route).unwrap();
+        assert_eq!(result.endpoint.base_url, provider.base_url);
+        assert_eq!(result.estimate_cost(250_000), 2.0);
+        assert!(resolve_route(&[], &route).is_err());
+        assert!(resolve_route(
+            &[ProviderConfig {
+                enabled: false,
+                ..provider.clone()
+            }],
+            &route
+        )
+        .is_err());
+        assert!(resolve_route(
+            &[provider],
+            &StageModelRoute {
+                model: "missing".into(),
+                ..route
+            }
+        )
+        .is_err());
     }
 }

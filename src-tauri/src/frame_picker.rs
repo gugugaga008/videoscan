@@ -11,12 +11,17 @@ use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
 use image::{Rgb, RgbImage};
 use rayon::prelude::*;
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
 use std::fs;
-use std::io::Read;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::Instant;
+use std::process::{Child, ChildStderr, ChildStdout, Command, ExitStatus, Output, Stdio};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+use tokio_util::sync::CancellationToken;
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -31,14 +36,211 @@ pub const VIDEO_EXTS: &[&str] = &[
     "mp4", "mov", "m4v", "avi", "mkv", "webm", "mpg", "mpeg", "wmv", "flv", "ts",
 ];
 
-fn hidden_cmd(program: &str) -> Command {
+type PreviewCallback = Arc<dyn Fn(&str) + Send + Sync>;
+
+thread_local! {
+    static BLOCKING_TOKEN: RefCell<Option<CancellationToken>> = const { RefCell::new(None) };
+    static FRAME_PREVIEW: RefCell<Option<PreviewCallback>> = const { RefCell::new(None) };
+}
+
+/// Tokio task locals do not cross spawn_blocking/rayon boundaries. Scope the queue's token
+/// explicitly so every FFmpeg/FFprobe process, including a blocked stdout reader, can stop.
+pub fn with_cancellation_token<T>(token: CancellationToken, work: impl FnOnce() -> T) -> T {
+    struct Restore(Option<CancellationToken>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            BLOCKING_TOKEN.with(|slot| slot.replace(self.0.take()));
+        }
+    }
+    let _restore = Restore(BLOCKING_TOKEN.with(|slot| slot.replace(Some(token))));
+    work()
+}
+
+pub fn with_frame_preview<T>(
+    callback: impl Fn(&str) + Send + Sync + 'static,
+    work: impl FnOnce() -> T,
+) -> T {
+    struct Restore(Option<PreviewCallback>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            FRAME_PREVIEW.with(|slot| slot.replace(self.0.take()));
+        }
+    }
+    let _restore = Restore(FRAME_PREVIEW.with(|slot| slot.replace(Some(Arc::new(callback)))));
+    work()
+}
+
+fn blocking_token() -> CancellationToken {
+    BLOCKING_TOKEN.with(|slot| slot.borrow().clone().unwrap_or_default())
+}
+
+pub(crate) fn check_cancelled() -> Result<()> {
+    if blocking_token().is_cancelled() {
+        return Err(anyhow!("任务已取消"));
+    }
+    Ok(())
+}
+
+fn preview_frame(path: &str) {
+    let callback = FRAME_PREVIEW.with(|slot| slot.borrow().clone());
+    if let Some(callback) = callback {
+        callback(path);
+    }
+}
+
+/// A small Command wrapper ensures that no call site accidentally uses an uncancellable
+/// output()/status(). The watcher owns the Child handle, not a PID, so it cannot kill an
+/// unrelated process after PID reuse. It also drains stderr while raw stdout is read.
+pub(crate) struct HiddenCommand(Command);
+
+pub(crate) fn hidden_cmd(program: &str) -> HiddenCommand {
     #[allow(unused_mut)]
     let mut cmd = Command::new(program);
     #[cfg(windows)]
-    {
-        cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    HiddenCommand(cmd)
+}
+
+impl HiddenCommand {
+    pub(crate) fn arg(&mut self, arg: impl AsRef<OsStr>) -> &mut Self {
+        self.0.arg(arg);
+        self
     }
-    cmd
+
+    pub(crate) fn args<I, S>(&mut self, args: I) -> &mut Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        self.0.args(args);
+        self
+    }
+
+    fn stdout(&mut self, cfg: Stdio) -> &mut Self {
+        self.0.stdout(cfg);
+        self
+    }
+
+    fn stderr(&mut self, cfg: Stdio) -> &mut Self {
+        self.0.stderr(cfg);
+        self
+    }
+
+    fn spawn(&mut self) -> io::Result<WatchedChild> {
+        let token = blocking_token();
+        if token.is_cancelled() {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "任务已取消"));
+        }
+        let mut child = self.0.spawn()?;
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        let inner = Arc::new(Mutex::new(child));
+        let done = Arc::new((Mutex::new(false), Condvar::new()));
+        let watched = inner.clone();
+        let stopped = done.clone();
+        let watcher = thread::spawn(move || loop {
+            let (lock, wake) = &*stopped;
+            let finished = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if *finished {
+                break;
+            }
+            drop(wake.wait_timeout(finished, Duration::from_millis(20)));
+            let mut child = watched.lock().unwrap_or_else(|e| e.into_inner());
+            if token.is_cancelled() {
+                let _ = child.kill();
+                break;
+            }
+            if !matches!(child.try_wait(), Ok(None)) {
+                break;
+            }
+        });
+        Ok(WatchedChild {
+            inner,
+            stdout,
+            stderr,
+            done,
+            watcher: Some(watcher),
+        })
+    }
+
+    pub(crate) fn status(&mut self) -> io::Result<ExitStatus> {
+        self.spawn()?.wait()
+    }
+
+    fn output(&mut self) -> io::Result<Output> {
+        self.stdout(Stdio::piped()).stderr(Stdio::piped());
+        self.spawn()?.wait_with_output()
+    }
+}
+
+struct WatchedChild {
+    inner: Arc<Mutex<Child>>,
+    stdout: Option<ChildStdout>,
+    stderr: Option<ChildStderr>,
+    done: Arc<(Mutex<bool>, Condvar)>,
+    watcher: Option<thread::JoinHandle<()>>,
+}
+
+impl WatchedChild {
+    fn wait(&mut self) -> io::Result<ExitStatus> {
+        loop {
+            if let Some(status) = self
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .try_wait()?
+            {
+                return Ok(status);
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn wait_with_output(mut self) -> io::Result<Output> {
+        let stdout = self.stdout.take();
+        let stderr = self.stderr.take();
+        thread::scope(|scope| {
+            let err_reader = scope.spawn(move || -> io::Result<Vec<u8>> {
+                let mut bytes = Vec::new();
+                if let Some(mut stderr) = stderr {
+                    stderr.read_to_end(&mut bytes)?;
+                }
+                Ok(bytes)
+            });
+            let mut bytes = Vec::new();
+            if let Some(mut stdout) = stdout {
+                stdout.read_to_end(&mut bytes)?;
+            }
+            let stderr = err_reader
+                .join()
+                .map_err(|_| io::Error::other("stderr reader panicked"))??;
+            Ok(Output {
+                status: self.wait()?,
+                stdout: bytes,
+                stderr,
+            })
+        })
+    }
+}
+
+impl Drop for WatchedChild {
+    fn drop(&mut self) {
+        // Reap even on read/decode errors. Never wait while the cancellation watcher
+        // needs the Child mutex: kill first, then notify and join the watcher.
+        {
+            let mut child = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if matches!(child.try_wait(), Ok(None)) {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+        let (lock, wake) = &*self.done;
+        *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        wake.notify_all();
+        if let Some(watcher) = self.watcher.take() {
+            let _ = watcher.join();
+        }
+    }
 }
 
 pub fn resolve_binary(configured: &str, default_name: &str) -> String {
@@ -109,6 +311,7 @@ pub fn probe_video(video: &Path, ffprobe_bin: &str) -> Result<VideoMeta> {
         .output()
         .with_context(|| format!("无法执行 ffprobe ({})", ffprobe_bin))?;
 
+    check_cancelled()?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         return Err(anyhow!("ffprobe 读取失败: {}", stderr.trim()));
@@ -186,7 +389,10 @@ fn sample_gray_frames(
     sample_fps: f64,
     range: Option<(f64, f64)>,
 ) -> Result<Vec<Vec<u8>>> {
-    let vf = format!("fps={:.4},scale={}:{},format=gray", sample_fps, SAMPLE_W, SAMPLE_H);
+    let vf = format!(
+        "fps={:.4},scale={}:{},format=gray",
+        sample_fps, SAMPLE_W, SAMPLE_H
+    );
     let mut cmd = hidden_cmd(ffmpeg_bin);
     cmd.args(["-v", "error", "-nostdin"]);
     if let Some((start_s, dur_s)) = range {
@@ -206,11 +412,20 @@ fn sample_gray_frames(
         .stdout
         .take()
         .ok_or_else(|| anyhow!("无法读取 ffmpeg stdout"))?;
+    let stderr = child.stderr.take();
+    let err_reader = thread::spawn(move || {
+        let mut bytes = Vec::new();
+        if let Some(mut stderr) = stderr {
+            let _ = stderr.read_to_end(&mut bytes);
+        }
+        bytes
+    });
 
     let frame_bytes = SAMPLE_W * SAMPLE_H;
     let mut frames: Vec<Vec<u8>> = Vec::new();
 
     loop {
+        check_cancelled()?;
         let mut buf = vec![0u8; frame_bytes];
         let mut read_total = 0;
         while read_total < frame_bytes {
@@ -226,10 +441,12 @@ fn sample_gray_frames(
         frames.push(buf);
     }
 
-    let output = child.wait_with_output()?;
-    if frames.is_empty() {
-        let err = String::from_utf8_lossy(&output.stderr);
-        return Err(anyhow!("采样失败，未读到任何帧: {}", err.trim()));
+    let status = child.wait()?;
+    let stderr = err_reader.join().unwrap_or_default();
+    check_cancelled()?;
+    if !status.success() || frames.is_empty() {
+        let err = String::from_utf8_lossy(&stderr);
+        return Err(anyhow!("采样失败 ({}): {}", status, err.trim()));
     }
 
     Ok(frames)
@@ -431,10 +648,7 @@ fn allocate_bins(bins: &mut [Bin], budget: usize, max_share: f64) {
         return;
     }
 
-    let mut weights: Vec<f64> = bins
-        .iter()
-        .map(|b| b.score.max(1e-4).powf(1.3))
-        .collect();
+    let mut weights: Vec<f64> = bins.iter().map(|b| b.score.max(1e-4).powf(1.3)).collect();
     let w_sum: f64 = weights.iter().sum();
     if w_sum > 0.0 {
         for w in &mut weights {
@@ -560,7 +774,9 @@ pub fn extract_single_frame(video: &Path, ffmpeg_bin: &str, t: f64, out: &Path) 
         .status();
 
     match status {
-        Ok(s) => s.success() && out.exists() && fs::metadata(out).map(|m| m.len() > 0).unwrap_or(false),
+        Ok(s) => {
+            s.success() && out.exists() && fs::metadata(out).map(|m| m.len() > 0).unwrap_or(false)
+        }
         Err(_) => false,
     }
 }
@@ -715,6 +931,7 @@ pub fn compose_contact_sheets(
     let mut sheet_paths = Vec::new();
 
     for (chunk_idx, chunk) in items.chunks(per_sheet).enumerate() {
+        check_cancelled()?;
         let thumbs: Vec<(&FrameItem, RgbImage)> = chunk
             .par_iter()
             .filter_map(|it| {
@@ -733,7 +950,11 @@ pub fn compose_contact_sheets(
             continue;
         }
 
-        let cell_h = thumbs.iter().map(|(_, im)| im.height()).max().unwrap_or(270);
+        let cell_h = thumbs
+            .iter()
+            .map(|(_, im)| im.height())
+            .max()
+            .unwrap_or(270);
         let label_h: u32 = 34;
         let rows = (thumbs.len() as f64 / cols as f64).ceil() as u32;
         let actual_cols = (thumbs.len().min(cols)) as u32;
@@ -743,6 +964,7 @@ pub fn compose_contact_sheets(
         let mut sheet = RgbImage::from_pixel(w, h, Rgb([18, 18, 22]));
 
         for (i, (it, thumb)) in thumbs.iter().enumerate() {
+            check_cancelled()?;
             let r = (i / cols) as u32;
             let c = (i % cols) as u32;
             let x = c * cell_w;
@@ -812,6 +1034,56 @@ struct Cand {
     passes: bool,
 }
 
+fn save_rejected_thumbnails(cands: &[Cand], out_dir: &Path) -> Result<Vec<FrameItem>> {
+    check_cancelled()?;
+    fs::create_dir_all(out_dir)?;
+    for entry in fs::read_dir(out_dir)?.flatten() {
+        if entry.path().extension().and_then(|ext| ext.to_str()) == Some("jpg") {
+            fs::remove_file(entry.path())?;
+        }
+    }
+    let rejected: Vec<_> = cands.iter().filter(|cand| !cand.passes).collect();
+    let mut chosen = Vec::new();
+    let mut reasons = HashSet::new();
+    // First represent each rejection reason, then sample the remaining timeline evenly.
+    for cand in &rejected {
+        if reasons.insert(cand.note.as_str()) {
+            chosen.push(*cand);
+        }
+    }
+    let remaining: Vec<_> = rejected
+        .into_iter()
+        .filter(|cand| !chosen.iter().any(|selected| selected.id == cand.id))
+        .collect();
+    let count = (12usize.saturating_sub(chosen.len())).min(remaining.len());
+    for idx in 0..count {
+        chosen.push(remaining[idx * remaining.len() / count]);
+    }
+    chosen.truncate(12);
+    chosen.sort_by(|a, b| a.timestamp.total_cmp(&b.timestamp));
+    let mut items = Vec::with_capacity(chosen.len());
+    for (idx, cand) in chosen.into_iter().enumerate() {
+        check_cancelled()?;
+        let filename = format_filename_ts(idx + 1, cand.timestamp);
+        let path = out_dir.join(&filename);
+        let thumb = image::open(&cand.path)?.thumbnail(320, 180).to_rgb8();
+        save_jpeg(&thumb, &path, 78)?;
+        items.push(FrameItem {
+            index: idx + 1,
+            timestamp: (cand.timestamp * 1000.0).round() / 1000.0,
+            timecode: hhmmss(cand.timestamp),
+            path: path.to_string_lossy().to_string(),
+            filename,
+            score: cand.score,
+            bin_score: cand.bin_score,
+            kind: "rejected".into(),
+            quality: cand.quality.clone(),
+            note: cand.note.clone(),
+        });
+    }
+    Ok(items)
+}
+
 /// Pass 1: Full-video adaptive frame extraction + overview contact sheet(s)
 pub fn run_overview_extraction<F>(
     video: &Path,
@@ -825,6 +1097,7 @@ where
     F: FnMut(f32, &str),
 {
     let t_start = Instant::now();
+    check_cancelled()?;
     on_log(0.05, "正在读取视频元数据 (ffprobe)...");
     let meta = probe_video(video, ffprobe_bin)?;
     if meta.duration <= 0.0 {
@@ -853,10 +1126,7 @@ where
     };
     if mode != "custom" && cfg.max_budget_cap > 0 && budget > cfg.max_budget_cap {
         budget = cfg.max_budget_cap;
-        on_log(
-            0.10,
-            &format!("自动预算触发上限保护，调整为 {} 帧", budget),
-        );
+        on_log(0.10, &format!("自动预算触发上限保护，调整为 {} 帧", budget));
     }
 
     on_log(
@@ -870,10 +1140,14 @@ where
     let samples = sample_gray_frames(video, ffmpeg_bin, sample_fps, None)?;
     on_log(
         0.35,
-        &format!("已采样 {} 帧，正在计算全局 + 8x8 分块变化分...", samples.len()),
+        &format!(
+            "已采样 {} 帧，正在计算全局 + 8x8 分块变化分...",
+            samples.len()
+        ),
     );
 
     let raw_scores = diff_scores(&samples);
+    check_cancelled()?;
     let score = smooth1d(&raw_scores, 3);
 
     let mut bin_sec = if cfg.bin_sec <= 0.0 {
@@ -911,6 +1185,7 @@ where
 
     let mut cand_specs: Vec<(usize, usize)> = Vec::new();
     for b in &bins {
+        check_cancelled()?;
         if b.quota == 0 {
             continue;
         }
@@ -950,11 +1225,21 @@ where
 
     on_log(
         0.52,
-        &format!("正在并行抽取 {} 个全分辨率候选帧并评估画质...", cand_specs.len()),
+        &format!(
+            "正在并行抽取 {} 个全分辨率候选帧并评估画质...",
+            cand_specs.len()
+        ),
     );
 
-    // Bounded parallelism (4 concurrent ffmpeg processes) to avoid thrashing disk
-    let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build()?;
+    // Bounded parallelism (4 concurrent ffmpeg processes) to avoid thrashing disk.
+    // Rayon worker threads must explicitly inherit the calling blocking thread's token.
+    let token = blocking_token();
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .start_handler(move |_| {
+            BLOCKING_TOKEN.with(|slot| slot.replace(Some(token.clone())));
+        })
+        .build()?;
     let mut cands: Vec<Cand> = pool.install(|| {
         cand_specs
             .par_iter()
@@ -985,6 +1270,7 @@ where
             .collect()
     });
 
+    check_cancelled()?;
     if cands.is_empty() {
         return Err(anyhow!("候选帧抽取全部失败"));
     }
@@ -1011,6 +1297,9 @@ where
         }
     }
 
+    // Keep real thumbnails before candidates are renamed/deleted. Quality rejection
+    // remains observational: the existing coverage/top-up algorithm is unchanged.
+    let rejected_frames = save_rejected_thumbnails(&cands, &out_dir.join("rejected_frames"))?;
     let cand_map: HashMap<usize, Cand> = cands.iter().cloned().map(|c| (c.id, c)).collect();
 
     if kept_ids.len() < budget {
@@ -1029,14 +1318,20 @@ where
     }
 
     // Optional dedup
-    let mut kept: Vec<Cand> = kept_ids.into_iter().filter_map(|id| cand_map.get(&id).cloned()).collect();
+    let mut kept: Vec<Cand> = kept_ids
+        .into_iter()
+        .filter_map(|id| cand_map.get(&id).cloned())
+        .collect();
     if cfg.dedup_enabled {
         let before = kept.len();
         let mut deduped = Vec::new();
         let mut fps: Vec<Vec<f32>> = Vec::new();
         for c in kept {
             if let Some(ref v) = c.fp {
-                if fps.iter().any(|k| dot_f32(v, k) as f64 > cfg.dedup_threshold) {
+                if fps
+                    .iter()
+                    .any(|k| dot_f32(v, k) as f64 > cfg.dedup_threshold)
+                {
                     continue;
                 }
                 fps.push(v.clone());
@@ -1044,7 +1339,10 @@ where
             deduped.push(c);
         }
         if deduped.len() != before {
-            on_log(0.74, &format!("视觉去重：{} → {} 帧", before, deduped.len()));
+            on_log(
+                0.74,
+                &format!("视觉去重：{} → {} 帧", before, deduped.len()),
+            );
         }
         kept = deduped;
     }
@@ -1090,12 +1388,19 @@ where
             b.bin_score
                 .partial_cmp(&a.bin_score)
                 .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal))
+                .then_with(|| {
+                    b.score
+                        .partial_cmp(&a.score)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
         });
         for c in pool_cands {
             if cfg.dedup_enabled {
                 if let Some(ref v) = c.fp {
-                    if fp_sel.iter().any(|k| dot_f32(v, k) as f64 > cfg.dedup_threshold) {
+                    if fp_sel
+                        .iter()
+                        .any(|k| dot_f32(v, k) as f64 > cfg.dedup_threshold)
+                    {
                         continue;
                     }
                 }
@@ -1125,7 +1430,11 @@ where
             a.bin_score
                 .partial_cmp(&b.bin_score)
                 .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| a.score.partial_cmp(&b.score).unwrap_or(std::cmp::Ordering::Equal))
+                .then_with(|| {
+                    a.score
+                        .partial_cmp(&b.score)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
         });
         let mut drop_ids: HashSet<usize> = HashSet::new();
         for c in removable {
@@ -1166,7 +1475,10 @@ where
             }
             if cfg.dedup_enabled {
                 if let Some(ref v) = c.fp {
-                    if fp_sel.iter().any(|k| dot_f32(v, k) as f64 > cfg.dedup_threshold) {
+                    if fp_sel
+                        .iter()
+                        .any(|k| dot_f32(v, k) as f64 > cfg.dedup_threshold)
+                    {
                         continue;
                     }
                     fp_sel.push(v.clone());
@@ -1187,6 +1499,7 @@ where
     let mut items: Vec<FrameItem> = Vec::with_capacity(final_sel.len());
 
     for (i, mut c) in final_sel.into_iter().enumerate() {
+        check_cancelled()?;
         let idx = i + 1;
         let fname = format_filename_ts(idx, c.timestamp);
         let new_path = frames_dir.join(&fname);
@@ -1212,6 +1525,7 @@ where
             quality: c.quality,
             note: c.note,
         });
+        preview_frame(&items.last().unwrap().path);
     }
 
     if let Ok(rd) = fs::read_dir(&frames_dir) {
@@ -1265,6 +1579,21 @@ where
         sheet_quality,
     )?;
 
+    let cover_path = out_dir.join("cover.jpg");
+    let cover_frame = items
+        .iter()
+        .find(|frame| frame.note.is_empty())
+        .or_else(|| items.first())
+        .ok_or_else(|| anyhow!("未选出可生成封面的帧"))?;
+    let cover = image::open(&cover_frame.path)?
+        .thumbnail(960, 540)
+        .to_rgb8();
+    save_jpeg(&cover, &cover_path, 88)?;
+    check_cancelled()?;
+    if contact_sheets.is_empty() {
+        return Err(anyhow!("未生成有效总览大图"));
+    }
+
     let bin_infos: Vec<BinInfo> = bins
         .into_iter()
         .map(|b| BinInfo {
@@ -1278,7 +1607,6 @@ where
         .collect();
 
     let result = ExtractionResult {
-        rejected_frames: Vec::new(), cover_path: String::new(),
         output_dir: out_dir.to_string_lossy().to_string(),
         budget,
         mode: mode.to_string(),
@@ -1292,13 +1620,15 @@ where
         cold_bins,
         candidates: cands.len(),
         elapsed_ms: t_start.elapsed().as_millis() as u64,
+        rejected_frames,
+        cover_path: cover_path.to_string_lossy().to_string(),
     };
 
     // Persist selected.json for compatibility with external tools
-    let _ = fs::write(
+    fs::write(
         out_dir.join("selected.json"),
-        serde_json::to_string_pretty(&result).unwrap_or_default(),
-    );
+        serde_json::to_vec_pretty(&result)?,
+    )?;
 
     on_log(
         1.0,
@@ -1323,12 +1653,14 @@ pub fn extract_detail_segment_frames(
     cfg: &DetailExtractionConfig,
     ffmpeg_bin: &str,
 ) -> Result<(f64, f64, Vec<FrameItem>, Vec<String>)> {
+    check_cancelled()?;
     let padded_start = (start_sec - cfg.padding_sec).max(0.0);
     let padded_end = (end_sec + cfg.padding_sec).min(total_duration.max(end_sec));
     let seg_dur = (padded_end - padded_start).max(0.5);
 
+    let minimum = cfg.min_frames_per_segment.max(2);
     let desired_frames = ((seg_dur * cfg.target_fps).round() as usize)
-        .clamp(cfg.min_frames_per_segment.max(2), cfg.max_frames_per_segment.max(2));
+        .clamp(minimum, cfg.max_frames_per_segment.max(minimum));
 
     // Sample at high density inside the segment to pick sharpest + most informative change moments
     let sample_fps = (cfg.target_fps * 2.5).clamp(4.0, 10.0);
@@ -1351,7 +1683,13 @@ pub fn extract_detail_segment_frames(
         }
     }
 
-    let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build()?;
+    let token = blocking_token();
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .start_handler(move |_| {
+            BLOCKING_TOKEN.with(|slot| slot.replace(Some(token.clone())));
+        })
+        .build()?;
     let mut cands: Vec<(usize, f64, f64, PathBuf, FrameQuality)> = pool.install(|| {
         picked_idxs
             .par_iter()
@@ -1368,6 +1706,7 @@ pub fn extract_detail_segment_frames(
             .collect()
     });
 
+    check_cancelled()?;
     if cands.is_empty() {
         return Err(anyhow!(
             "片段 {:.1}s~{:.1}s 二次抽帧失败",
@@ -1384,7 +1723,9 @@ pub fn extract_detail_segment_frames(
     } else {
         for slot in 0..desired_frames {
             let lo = slot * cands.len() / desired_frames;
-            let hi = ((slot + 1) * cands.len() / desired_frames).max(lo + 1).min(cands.len());
+            let hi = ((slot + 1) * cands.len() / desired_frames)
+                .max(lo + 1)
+                .min(cands.len());
             if let Some(best) = cands[lo..hi]
                 .iter()
                 .max_by(|a, b| {
@@ -1402,6 +1743,7 @@ pub fn extract_detail_segment_frames(
     let mut keep_paths: HashSet<PathBuf> = HashSet::new();
     let mut items = Vec::with_capacity(selected.len());
     for (i, (_, abs_t, sc, old_path, q)) in selected.into_iter().enumerate() {
+        check_cancelled()?;
         let idx = i + 1;
         let fname = format_filename_ts(idx, abs_t);
         let new_path = seg_out_dir.join(&fname);
@@ -1425,6 +1767,7 @@ pub fn extract_detail_segment_frames(
             quality: q,
             note: String::new(),
         });
+        preview_frame(&items.last().unwrap().path);
     }
 
     if let Ok(rd) = fs::read_dir(seg_out_dir) {
@@ -1485,6 +1828,63 @@ mod tests {
         allocate_bins(&mut bins, 8, 0.5);
         let total_q: usize = bins.iter().map(|b| b.quota).sum();
         assert_eq!(total_q, 8);
+    }
+
+    #[test]
+    fn test_cancellation_interrupts_blocking_ffmpeg_stdout() {
+        let ffmpeg = resolve_binary("", "ffmpeg");
+        let token = CancellationToken::new();
+        let worker_token = token.clone();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let worker = thread::spawn(move || {
+            with_cancellation_token(worker_token, || {
+                // fps=0.001 buffers for ~1000 seconds: the read below is genuinely blocked.
+                let mut command = hidden_cmd(&ffmpeg);
+                command
+                    .args([
+                        "-v",
+                        "error",
+                        "-nostdin",
+                        "-re",
+                        "-f",
+                        "lavfi",
+                        "-i",
+                        "color=s=256x144:r=1",
+                        "-vf",
+                        "fps=0.001",
+                        "-f",
+                        "rawvideo",
+                        "-pix_fmt",
+                        "gray",
+                        "-",
+                    ])
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null());
+                let mut child = command
+                    .spawn()
+                    .expect("FFmpeg must be installed for cancellation acceptance");
+                let mut stdout = child.stdout.take().unwrap();
+                started_tx.send(()).unwrap();
+                let mut bytes = [0u8; SAMPLE_W * SAMPLE_H];
+                let read = stdout.read_exact(&mut bytes);
+                let status = child.wait().unwrap();
+                done_tx
+                    .send((read.is_err(), !status.success(), check_cancelled().is_err()))
+                    .unwrap();
+            })
+        });
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        // Let the OS enter the blocking pipe read before cancellation.
+        thread::sleep(Duration::from_millis(100));
+        let started = Instant::now();
+        token.cancel();
+        assert_eq!(
+            done_rx.recv_timeout(Duration::from_secs(3)).unwrap(),
+            (true, true, true)
+        );
+        worker.join().unwrap();
+        assert!(started.elapsed() < Duration::from_secs(3));
     }
 
     #[test]
