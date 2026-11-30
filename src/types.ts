@@ -142,6 +142,22 @@ export interface PromptPreset {
   mergeUserPrompt: string;
 }
 
+export interface ScheduleRuleInput {
+  id?:string|null;name:string;enabled:boolean;startTime:string;endTime:string;daysOfWeek:number[];
+  scopeKind:"all"|"project"|"folder";scopeValue:string;sortOrder:"newest_first"|"oldest_first"|"shortest_first"|"failed_first";
+  includeFailed:boolean;overrideModelEnabled:boolean;overrideRouting:ModelRoutingConfig;overrideVlmWorkers:number|null;
+  maxVideosPerRun:number;maxTokensPerRun:number;maxCostRmbPerRun:number;consecutiveFailLimit:number;
+}
+export interface ScheduleRule extends Omit<ScheduleRuleInput,"id"> {id:string;createdAt:string;updatedAt:string;}
+export interface ScheduleRun {
+  id:string;ruleId:string;ruleName:string;startedAt:string;endedAt:string|null;status:string;
+  videosQueued:number;videosCompleted:number;videosFailed:number;tokensUsed:number;estimatedCostRmb:number;stopReason:string;
+}
+export interface SchedulerStatus {
+  enabledRuleCount:number;activeRun:ScheduleRun|null;nextTriggerAt:string|null;nextRuleName:string|null;remainingWindowSec:number|null;
+  rules:ScheduleRule[];recentRuns:ScheduleRun[];
+}
+
 export interface UpdaterSettings {
   autoCheckOnStartup:boolean; mirrorMode:string; repo:string; customManifestUrl:string; silentInstall:boolean;
 }
@@ -407,6 +423,7 @@ export interface TagStat {
 }
 
 export interface QueueTask {
+  triggerSource?:string;routingOverrideJson?:string|null;
   lastStatusNote: string | null;
   errorCategory: string | null;
   errorId: string | null;

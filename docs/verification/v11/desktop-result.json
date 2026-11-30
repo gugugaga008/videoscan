@@ -1,0 +1,41 @@
+{
+  "version": "1.1.0",
+  "dataDir": "E:\\tools\\videoScan\\_tmp\\v11\\desktop-qa\\data",
+  "videos": [
+    {
+      "id": "aaf9ce3c-0d53-4ab6-a8d5-c4ccd3e20fa3",
+      "codec": "hevc",
+      "pixFmt": "yuv420p10le"
+    },
+    {
+      "id": "3c6148b4-a155-4734-9c06-fbfa4b38a872",
+      "codec": "h264",
+      "pixFmt": "yuv420p"
+    }
+  ],
+  "run": {
+    "id": "45679281-0b07-457e-a3e0-8ff6d36d9173",
+    "ruleId": "93a7e818-2ffd-4a99-abb6-076ebd1a9908",
+    "ruleName": "v1.1 验收 · 夜间额度",
+    "startedAt": "2026-11-30T16:49:57.028240200+00:00",
+    "endedAt": "2026-11-30T16:49:57.963473400+00:00",
+    "status": "paused_budget",
+    "videosQueued": 1,
+    "videosCompleted": 0,
+    "videosFailed": 0,
+    "tokensUsed": 150,
+    "estimatedCostRmb": 0.0015,
+    "stopReason": "达到本次视频数、Token 或费用预算上限，已停止新请求并保存断点",
+    "consecutiveFails": 0,
+    "windowKey": null,
+    "windowEndsAt": null,
+    "manualTrigger": true
+  },
+  "update": {
+    "current": "1.1.0",
+    "latest": "1.2.0",
+    "sha256": "b591e2f3be51af122457adcef533d68bf976d454a88269479d5cf3d627e322c5"
+  },
+  "diagnosticErrors": 6,
+  "boundary": "Real release/IPC/FFmpeg/UI; deterministic loopback model and update fixtures; no cloud model, no installer execution."
+}

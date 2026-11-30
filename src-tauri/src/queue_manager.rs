@@ -1,6 +1,9 @@
 //! Persisted, stage-aware queue. Local extraction and API requests use independent limits.
 use crate::{
-    models::{BatchDeleteResult, PipelineProgressEvent, QueueSnapshot, QueueTask},
+    models::{
+        BatchDeleteResult, PipelineProgressEvent, QueueSnapshot, QueueTask, ScheduleRule,
+        ScheduleRun,
+    },
     pipeline,
     store::AppStore,
 };
@@ -22,6 +25,8 @@ struct ActiveTask {
     token: CancellationToken,
     // Cancellation requests and completed execution are different signals.
     exited: CancellationToken,
+    run_id: Option<String>,
+    graceful_stop: CancellationToken,
 }
 
 #[derive(Default)]
@@ -71,6 +76,8 @@ pub struct QueueManager {
     deleting: Mutex<HashSet<String>>,
     transitions: Mutex<()>,
     diagnostic_reporter: Mutex<Option<crate::runtime::DiagnosticReporter>>,
+    scheduler_notify: Mutex<Option<Arc<Notify>>>,
+    scheduled_vlm_slots: Mutex<HashMap<String, Arc<Semaphore>>>,
     extract_slots: Arc<Semaphore>,
     vlm_slots: Arc<Semaphore>,
     extract_active: Arc<AtomicUsize>,
@@ -91,6 +98,8 @@ impl QueueManager {
             deleting: Mutex::new(HashSet::new()),
             transitions: Mutex::new(()),
             diagnostic_reporter: Mutex::new(None),
+            scheduler_notify: Mutex::new(None),
+            scheduled_vlm_slots: Mutex::new(HashMap::new()),
             extract_slots: Arc::new(Semaphore::new(cfg.max_extract_workers.clamp(1, 6))),
             vlm_slots: Arc::new(Semaphore::new(cfg.max_vlm_workers.clamp(1, 10))),
             extract_active: Arc::new(AtomicUsize::new(0)),
@@ -167,6 +176,214 @@ impl QueueManager {
             extract_active: self.extract_active.clone(),
             vlm_active: self.vlm_active.clone(),
         }
+    }
+    pub fn set_scheduler_notify(&self, notify: Arc<Notify>) {
+        *self.scheduler_notify.lock().unwrap() = Some(notify);
+    }
+    fn notify_scheduler(&self) {
+        if let Some(notify) = self.scheduler_notify.lock().unwrap().as_ref() {
+            notify.notify_one();
+        }
+    }
+    pub(crate) fn enqueue_schedule(
+        &self,
+        rule: &ScheduleRule,
+        key: Option<&str>,
+        ends: Option<&str>,
+        manual: bool,
+    ) -> Result<Option<ScheduleRun>> {
+        let lock = self.transitions.lock().unwrap();
+        if self.installing.load(Ordering::SeqCst) {
+            bail!("正在准备安装更新，暂不能启动定时分析");
+        }
+        let mut excluded = self.deleting.lock().unwrap().clone();
+        excluded.extend(
+            self.active
+                .lock()
+                .unwrap()
+                .values()
+                .map(|a| a.video_id.clone()),
+        );
+        let run = self
+            .store
+            .enqueue_schedule_run(rule, key, ends, manual, &excluded)?;
+        drop(lock);
+        if let Some(run) = &run {
+            crate::scheduler::log_status("info", "已启动定时分析", Some(run));
+            self.notify_scheduler();
+            self.wake();
+        }
+        Ok(run)
+    }
+    fn wind_down_locked(
+        &self,
+        run: &ScheduleRun,
+        status: &str,
+        reason: &str,
+        hard: bool,
+    ) -> Result<ScheduleRun> {
+        let stopped = self.store.wind_down_schedule_run(&run.id, status, reason)?;
+        for (id, active) in self
+            .active
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, a)| a.run_id.as_deref() == Some(run.id.as_str()))
+        {
+            active.graceful_stop.cancel();
+            if hard {
+                if let Some(mut task) = self.store.get_queue_task(id)? {
+                    task.status = "paused".into();
+                    task.last_status_note = Some(reason.into());
+                    self.store.update_queue_task(&task)?;
+                }
+                active.token.cancel();
+            }
+        }
+        if run.status == "running" || run.status != stopped.status {
+            crate::scheduler::log_status(
+                if hard { "error" } else { "warn" },
+                reason,
+                Some(&stopped),
+            );
+            self.notify_scheduler();
+        }
+        Ok(stopped)
+    }
+    pub(crate) fn stop_schedule_run(
+        &self,
+        id: &str,
+        status: &str,
+        reason: &str,
+        hard: bool,
+    ) -> Result<ScheduleRun> {
+        let lock = self.transitions.lock().unwrap();
+        let run = self
+            .store
+            .get_schedule_run(id)?
+            .ok_or_else(|| anyhow!("定时运行不存在"))?;
+        if run.ended_at.is_none() {
+            self.wind_down_locked(&run, status, reason, hard)?;
+        }
+        self.reconcile_schedules_locked(chrono::Local::now())?;
+        let run = self
+            .store
+            .get_schedule_run(id)?
+            .ok_or_else(|| anyhow!("定时运行不存在"))?;
+        drop(lock);
+        self.notify_scheduler();
+        self.wake();
+        Ok(run)
+    }
+    fn reconcile_schedules_locked(&self, now: chrono::DateTime<chrono::Local>) -> Result<()> {
+        for (run, rule) in self.store.active_schedule_runs()? {
+            if run.status == "running" {
+                if let Some((status, reason, hard)) =
+                    crate::scheduler::stop_condition(&rule, &run, now)
+                {
+                    self.wind_down_locked(&run, status, reason, hard)?;
+                }
+            } else {
+                // Restore the soft barrier after restart as well as for newly claimed workers.
+                self.wind_down_locked(&run, &run.status, &run.stop_reason, false)?;
+            }
+            let live = self
+                .active
+                .lock()
+                .unwrap()
+                .values()
+                .any(|a| a.run_id.as_deref() == Some(run.id.as_str()));
+            self.store.end_schedule_run_if_idle(&run.id, live)?;
+            if !live
+                && self
+                    .store
+                    .get_schedule_run(&run.id)?
+                    .is_some_and(|r| r.ended_at.is_some())
+            {
+                self.scheduled_vlm_slots.lock().unwrap().remove(&run.id);
+                self.notify_scheduler();
+            }
+        }
+        Ok(())
+    }
+    pub(crate) fn reconcile_schedules_at(
+        &self,
+        now: chrono::DateTime<chrono::Local>,
+    ) -> Result<()> {
+        let _lock = self.transitions.lock().unwrap();
+        self.reconcile_schedules_locked(now)
+    }
+    pub(crate) fn context_for_task(
+        &self,
+        task: &QueueTask,
+        token: CancellationToken,
+    ) -> crate::runtime::RuntimeContext {
+        let mut context = self.context(token);
+        if let Some(limit) = task.override_vlm_workers {
+            context.vlm_slots = if let Some(run_id) = crate::scheduler::task_run_id(task) {
+                self.scheduled_vlm_slots
+                    .lock()
+                    .unwrap()
+                    .entry(run_id.to_owned())
+                    .or_insert_with(|| Arc::new(Semaphore::new(limit.clamp(1, 10))))
+                    .clone()
+            } else {
+                // A detached manual resume has no shared run pool to retain indefinitely.
+                Arc::new(Semaphore::new(limit.clamp(1, 10)))
+            };
+        }
+        context
+    }
+    pub(crate) fn policy_for_task(
+        self: &Arc<Self>,
+        task: &QueueTask,
+    ) -> Result<crate::runtime::TaskPolicy> {
+        let routing_override = task
+            .routing_override_json
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()
+            .map_err(|e| anyhow!("任务专属模型路由 JSON 无效：{e:#}"))?;
+        let graceful_stop = self
+            .active
+            .lock()
+            .unwrap()
+            .get(&task.id)
+            .map(|a| a.graceful_stop.clone())
+            .unwrap_or_default();
+        let manager = Arc::downgrade(self);
+        let task_id = task.id.clone();
+        let usage_reporter: crate::runtime::UsageReporter = Arc::new(move |tokens, cost| {
+            let manager = manager.upgrade().ok_or_else(|| anyhow!("队列已关闭"))?;
+            let lock = manager.transitions.lock().unwrap();
+            manager.store.record_task_usage(&task_id, tokens, cost)?;
+            manager.reconcile_schedules_locked(chrono::Local::now())?;
+            drop(lock);
+            manager.notify_scheduler();
+            Ok(())
+        });
+        let manager = Arc::downgrade(self);
+        let run_id = crate::scheduler::task_run_id(task).map(str::to_owned);
+        let checkpoint: crate::runtime::PhaseCheckpoint = Arc::new(move || {
+            if let Some(run_id) = &run_id {
+                let manager = manager.upgrade().ok_or_else(|| anyhow!("队列已关闭"))?;
+                manager.reconcile_schedules_at(chrono::Local::now())?;
+                if manager
+                    .store
+                    .get_schedule_run(run_id)?
+                    .is_none_or(|r| r.status != "running" || r.ended_at.is_some())
+                {
+                    return Err(crate::runtime::GracefulPause.into());
+                }
+            }
+            Ok(())
+        });
+        Ok(crate::runtime::TaskPolicy {
+            routing_override,
+            graceful_stop,
+            usage_reporter,
+            checkpoint,
+        })
     }
     pub fn begin_install(self: &Arc<Self>) -> Result<QueueInstallGuard> {
         let _transition = self.transitions.lock().unwrap();
@@ -314,12 +531,24 @@ impl QueueManager {
     }
     pub fn snapshot(&self) -> Result<QueueSnapshot> {
         let c = self.store.load_settings().concurrency;
+        let tasks = self.store.list_queue_tasks()?;
+        let mut dedicated = HashMap::<String, usize>::new();
+        for task in tasks.iter().filter(|task| task.status == "running") {
+            if let (Some(run), Some(limit)) = (
+                crate::scheduler::task_run_id(task),
+                task.override_vlm_workers,
+            ) {
+                dedicated
+                    .entry(run.to_owned())
+                    .or_insert(limit.clamp(1, 10));
+            }
+        }
         Ok(QueueSnapshot {
-            tasks: self.store.list_queue_tasks()?,
+            tasks,
             extract_running: self.extract_active.load(Ordering::SeqCst),
             extract_limit: c.max_extract_workers,
             vlm_running: self.vlm_active.load(Ordering::SeqCst),
-            vlm_limit: c.max_vlm_workers,
+            vlm_limit: c.max_vlm_workers + dedicated.values().sum::<usize>(),
         })
     }
     pub fn broadcast(&self) {
@@ -406,6 +635,13 @@ impl QueueManager {
                 if !["paused", "failed", "cancelled"].contains(&task.status.as_str()) {
                     bail!("仅暂停、失败或取消的任务可以续跑");
                 }
+                // An explicit resume is a manual action, not a resurrection of a closed run.
+                if crate::scheduler::task_run_id(&task).is_some() {
+                    task.trigger_source = "manual".into();
+                    // An explicit manual resume returns to the shared global limiter;
+                    // separate per-task semaphores would silently multiply concurrency.
+                    task.override_vlm_workers = None;
+                }
                 task.status = "queued".into();
                 task.retry_count = task
                     .retry_count
@@ -438,8 +674,9 @@ impl QueueManager {
         }
         Ok(())
     }
-    fn claim_tasks(&self) -> Result<Vec<(QueueTask, CancellationToken)>> {
+    pub(crate) fn claim_tasks(&self) -> Result<Vec<(QueueTask, CancellationToken)>> {
         let transition = self.transitions.lock().unwrap();
+        self.reconcile_schedules_locked(chrono::Local::now())?;
         if self.installing.load(Ordering::SeqCst) {
             return Ok(Vec::new());
         }
@@ -448,9 +685,26 @@ impl QueueManager {
         let active_videos: HashSet<_> = active.values().map(|task| task.video_id.clone()).collect();
         let deleting = self.deleting.lock().unwrap().clone();
         let cfg = self.store.load_settings().concurrency;
-        let capacity = cfg.max_extract_workers + cfg.max_vlm_workers;
+        let dedicated = tasks
+            .iter()
+            .filter(|t| t.status == "queued")
+            .filter_map(|t| t.override_vlm_workers)
+            .max()
+            .unwrap_or(0);
+        let capacity = cfg.max_extract_workers + cfg.max_vlm_workers + dedicated;
         let mut selected = Vec::new();
         for mut task in tasks.into_iter().filter(|t| t.status == "queued") {
+            if let Some(run_id) = crate::scheduler::task_run_id(&task) {
+                if self
+                    .store
+                    .get_schedule_run(run_id)?
+                    .is_none_or(|r| r.status != "running" || r.ended_at.is_some())
+                {
+                    task.status = "paused".into();
+                    self.store.update_queue_task(&task)?;
+                    continue;
+                }
+            }
             if active.len() >= capacity {
                 break;
             }
@@ -472,6 +726,8 @@ impl QueueManager {
                     video_id: task.video_id.clone(),
                     token: token.clone(),
                     exited: CancellationToken::new(),
+                    run_id: crate::scheduler::task_run_id(&task).map(str::to_owned),
+                    graceful_stop: CancellationToken::new(),
                 },
             );
             selected.push((task, token));
@@ -528,7 +784,7 @@ impl QueueManager {
             }
         }
     }
-    async fn execute(self: Arc<Self>, task: QueueTask, token: CancellationToken) {
+    pub(crate) async fn execute(self: Arc<Self>, task: QueueTask, token: CancellationToken) {
         let id = task.id.clone();
         let video_id = task.video_id.clone();
         let state = Arc::new(Mutex::new(TaskProgress {
@@ -603,69 +859,75 @@ impl QueueManager {
         {
             settings.ffprobe_path = path.to_string_lossy().into();
         }
-        let context = crate::runtime::RuntimeContext {
-            token: token.clone(),
-            extract_slots: self.extract_slots.clone(),
-            vlm_slots: self.vlm_slots.clone(),
-            extract_active: self.extract_active.clone(),
-            vlm_active: self.vlm_active.clone(),
-        };
+        let context = self.context_for_task(&task, token.clone());
+        let policy = self.policy_for_task(&task);
         let activity_manager = Arc::downgrade(&self);
         let activity: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
             if let Some(manager) = activity_manager.upgrade() {
                 manager.broadcast();
             }
         });
-        let result = crate::runtime::activity_scope(
-            activity,
-            crate::runtime::scope(
-                context,
-                crate::runtime::retry_scope(
-                    retry_reporter,
-                    crate::runtime::restart_scope(task.current_stage == "restart", async {
-                        match task.task_kind.as_str() {
-                            "extract" => {
-                                pipeline::run_stage_extract(
-                                    &self.store,
-                                    &settings,
-                                    &video_id,
-                                    on_progress,
-                                )
-                                .await
-                            }
-                            "overview" => {
-                                pipeline::run_stage_overview(
-                                    &self.store,
-                                    &settings,
-                                    &video_id,
-                                    on_progress,
-                                )
-                                .await
-                            }
-                            "detail" => {
-                                pipeline::run_stage_detail_and_enrich(
-                                    &self.store,
-                                    &settings,
-                                    &video_id,
-                                    on_progress,
-                                )
-                                .await
-                            }
-                            _ => {
-                                pipeline::run_full_pipeline(
-                                    &self.store,
-                                    &settings,
-                                    &video_id,
-                                    on_progress,
-                                )
-                                .await
-                            }
-                        }
-                    }),
-                ),
-            ),
-        )
-        .await;
+        let result = match policy {
+            Err(error) => Err(error),
+            Ok(policy) => {
+                crate::runtime::policy_scope(
+                    policy,
+                    crate::runtime::activity_scope(
+                        activity,
+                        crate::runtime::scope(
+                            context,
+                            crate::runtime::retry_scope(
+                                retry_reporter,
+                                crate::runtime::restart_scope(
+                                    task.current_stage == "restart",
+                                    Box::pin(async {
+                                        match task.task_kind.as_str() {
+                                            "extract" => {
+                                                pipeline::run_stage_extract(
+                                                    &self.store,
+                                                    &settings,
+                                                    &video_id,
+                                                    on_progress,
+                                                )
+                                                .await
+                                            }
+                                            "overview" => {
+                                                pipeline::run_stage_overview(
+                                                    &self.store,
+                                                    &settings,
+                                                    &video_id,
+                                                    on_progress,
+                                                )
+                                                .await
+                                            }
+                                            "detail" => {
+                                                pipeline::run_stage_detail_and_enrich(
+                                                    &self.store,
+                                                    &settings,
+                                                    &video_id,
+                                                    on_progress,
+                                                )
+                                                .await
+                                            }
+                                            _ => {
+                                                pipeline::run_full_pipeline(
+                                                    &self.store,
+                                                    &settings,
+                                                    &video_id,
+                                                    on_progress,
+                                                )
+                                                .await
+                                            }
+                                        }
+                                    }),
+                                ),
+                            ),
+                        ),
+                    ),
+                )
+                .await
+            }
+        };
         if let Err(error) = self.finish_execution(&task, &token, result.as_ref().err()) {
             self.emit_progress(&PipelineProgressEvent {
                 task_id: task.id,
@@ -681,13 +943,16 @@ impl QueueManager {
             });
         }
     }
-    fn finish_execution(
+    pub(crate) fn finish_execution(
         &self,
         task: &QueueTask,
         token: &CancellationToken,
         error: Option<&anyhow::Error>,
     ) -> Result<()> {
-        let raw_error = error.map(|error| format!("{error:#}"));
+        let graceful = error.is_some_and(crate::runtime::is_graceful_pause);
+        let raw_error = error
+            .filter(|_| !graceful)
+            .map(|error| format!("{error:#}"));
         let category = if token.is_cancelled() {
             "cancelled"
         } else {
@@ -727,6 +992,8 @@ impl QueueManager {
                 if current.status == "running" {
                     current.status = if token.is_cancelled() {
                         "cancelled"
+                    } else if graceful {
+                        "paused"
                     } else if error.is_some() {
                         "failed"
                     } else {
@@ -734,11 +1001,12 @@ impl QueueManager {
                     }
                     .into();
                     current.error_message = raw_error.clone();
-                    current.error_category = if error.is_some() || token.is_cancelled() {
-                        Some(category.into())
-                    } else {
-                        None
-                    };
+                    current.error_category =
+                        if (!graceful && error.is_some()) || token.is_cancelled() {
+                            Some(category.into())
+                        } else {
+                            None
+                        };
                     current.error_id = error_id;
                     if current.status == "completed" {
                         current.progress = 1.0;
@@ -751,18 +1019,20 @@ impl QueueManager {
                     current.error_message = raw_error;
                     current.error_category = Some("cancelled".into());
                 }
-                self.store.update_queue_task(&current)?;
+                self.store.finish_queue_task(&current)?;
             }
             Ok(())
         })();
         let active = self.active.lock().unwrap().remove(&task.id);
+        let reconciled = self.reconcile_schedules_locked(chrono::Local::now());
         drop(transition);
         // Signal only after the final write, so a forced delete cannot race a stale completion.
         if let Some(active) = active {
             active.exited.cancel();
         }
+        self.notify_scheduler();
         self.wake();
-        saved
+        saved.and(reconciled)
     }
 }
 
@@ -1300,6 +1570,8 @@ mod tests {
                 video_id: task.video_id.clone(),
                 token: token.clone(),
                 exited: CancellationToken::new(),
+                run_id: None,
+                graceful_stop: CancellationToken::new(),
             },
         );
         let paused = manager.control(&task.id, "pause").unwrap();

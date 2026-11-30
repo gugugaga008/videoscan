@@ -1,0 +1,18 @@
+
+> videoscan@1.1.0 build E:\tools\videoScan
+> tsc && vite build
+
+vite v6.4.6 building for production...
+transforming...
+✓ 1702 modules transformed.
+rendering chunks...
+computing gzip size...
+dist/index.html                                  0.44 kB │ gzip:   0.34 kB
+dist/assets/VideoStudio-o62UM9oM.css            27.51 kB │ gzip:   5.34 kB
+dist/assets/index-rcbJlCma.css                  74.79 kB │ gzip:  14.55 kB
+dist/assets/RoutingSettings-CtURpagA.js          4.18 kB │ gzip:   1.60 kB
+dist/assets/ScheduledAnalysisView-XOkfvVAY.js   16.41 kB │ gzip:   4.98 kB
+dist/assets/SettingsLayout-Da4xEBzj.js          39.93 kB │ gzip:  12.39 kB
+dist/assets/VideoStudio-CyrmNCAs.js            103.03 kB │ gzip:  29.29 kB
+dist/assets/index-DOZV872b.js                  488.00 kB │ gzip: 150.26 kB
+✓ built in 1.83s

@@ -146,12 +146,14 @@ await check("main Chinese/English keys and interpolation variables are complete 
     const variables = text => [...text.matchAll(/\{(\w+)\}/g)].map(match => match[1]).sort();
     assert.deepEqual(variables(zh[key]), variables(en[key]), key);
   }
+  const localMessages={...loadTs("components/queue/scheduleMessages.ts").scheduleMessages,...loadTs("components/settings/m8Messages.ts").m8Messages};
+  for(const[key,pair]of Object.entries(localMessages)){assert.ok(pair.zh&&pair.en,`${key}: local languages`);assert.deepEqual([...pair.zh.matchAll(/\{(\w+)\}/g)].map(m=>m[1]).sort(),[...pair.en.matchAll(/\{(\w+)\}/g)].map(m=>m[1]).sort(),key);}
   const scope = files(root).filter(path => /(?:App\.tsx|components[\\/](?:library|queue|tags)[\\/].*\.tsx|common[\\/](?:ErrorBoundary|Lightbox|VideoCard)\.tsx)$/.test(path));
   for (const path of scope) {
     const text = readFileSync(path, "utf8");
     const source = ts.createSourceFile(path, text, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
     function visit(node) {
-      if (ts.isCallExpression(node) && node.expression.getText(source) === "t" && node.arguments[0] && ts.isStringLiteral(node.arguments[0])) assert.ok(zh[node.arguments[0].text], `${path}: missing ${node.arguments[0].text}`);
+      if (ts.isCallExpression(node) && node.expression.getText(source) === "t" && node.arguments[0] && ts.isStringLiteral(node.arguments[0])) assert.ok(zh[node.arguments[0].text]||localMessages[node.arguments[0].text], `${path}: missing ${node.arguments[0].text}`);
       ts.forEachChild(node, visit);
     }
     visit(source);
@@ -175,4 +177,4 @@ await check("source red lines: no demo state/catalog/CSS and no bare img outside
   assert.match(css, /max-width:\s*1280px/);
   assert.match(css, /grid-template-columns:\s*44px 72px minmax\(220px, 1\.8fr\) minmax\(180px, 260px\) 92px 156px/);
 });
-console.log(`M7 frontend verification: ${count} checks passed`);
+console.log(`v1.1 frontend verification: ${count} checks passed`);

@@ -10,6 +10,7 @@ pub mod models;
 pub mod pipeline;
 pub mod queue_manager;
 pub mod runtime;
+pub mod scheduler;
 pub mod store;
 pub mod updater;
 pub mod vision_client;
@@ -24,6 +25,7 @@ mod desktop {
         media_server::{MediaServer, PlaybackInfo},
         models::*,
         queue_manager::QueueManager,
+        scheduler::SchedulerManager,
         store::{render_markdown_report, AppStore},
         updater::{UpdateCheckResult, UpdaterManager},
         vision_client,
@@ -43,6 +45,7 @@ mod desktop {
         pub media: Arc<MediaServer>,
         pub diagnostics: Arc<Diagnostics>,
         pub updater: Arc<UpdaterManager>,
+        pub scheduler: Arc<SchedulerManager>,
     }
     type Cmd<T> = std::result::Result<T, String>;
     fn diagnostic_result(result: Result<ErrorLogItem>) -> Option<String> {
@@ -87,6 +90,68 @@ mod desktop {
         } else {
             Ok(())
         }
+    }
+
+    #[tauri::command]
+    async fn get_scheduler_status(state: State<'_, AppState>) -> Cmd<SchedulerStatus> {
+        let scheduler = state.scheduler.clone();
+        tauri::async_runtime::spawn_blocking(move || scheduler.get_status())
+            .await
+            .map_err(error)?
+            .map_err(error)
+    }
+    #[tauri::command]
+    async fn upsert_schedule_rule(
+        state: State<'_, AppState>,
+        rule: ScheduleRuleInput,
+    ) -> Cmd<ScheduleRule> {
+        let scheduler = state.scheduler.clone();
+        tauri::async_runtime::spawn_blocking(move || scheduler.upsert_rule(rule))
+            .await
+            .map_err(error)?
+            .map_err(error)
+    }
+    #[tauri::command]
+    async fn toggle_schedule_rule(
+        state: State<'_, AppState>,
+        rule_id: String,
+        enabled: bool,
+    ) -> Cmd<ScheduleRule> {
+        let scheduler = state.scheduler.clone();
+        tauri::async_runtime::spawn_blocking(move || scheduler.toggle_rule(&rule_id, enabled))
+            .await
+            .map_err(error)?
+            .map_err(error)
+    }
+    #[tauri::command]
+    async fn delete_schedule_rule(state: State<'_, AppState>, rule_id: String) -> Cmd<()> {
+        let scheduler = state.scheduler.clone();
+        tauri::async_runtime::spawn_blocking(move || scheduler.delete_rule(&rule_id))
+            .await
+            .map_err(error)?
+            .map_err(error)
+    }
+    #[tauri::command]
+    async fn trigger_schedule_rule_now(
+        state: State<'_, AppState>,
+        rule_id: String,
+    ) -> Cmd<ScheduleRun> {
+        let scheduler = state.scheduler.clone();
+        tauri::async_runtime::spawn_blocking(move || scheduler.trigger_now(&rule_id))
+            .await
+            .map_err(error)?
+            .map_err(error)
+    }
+    #[tauri::command]
+    async fn stop_active_schedule_run(
+        state: State<'_, AppState>,
+        run_id: String,
+    ) -> Cmd<ScheduleRun> {
+        let scheduler = state.scheduler.clone();
+        tauri::async_runtime::spawn_blocking(move || scheduler.stop_run(&run_id))
+            .await
+            .map_err(error)?
+            .map_err(error)
     }
 
     #[tauri::command]
@@ -398,25 +463,66 @@ mod desktop {
         state.store.delete_provider(&provider_id).map_err(error)
     }
     #[tauri::command]
-    async fn fetch_provider_models(provider: ProviderConfig) -> Cmd<Vec<String>> {
+    async fn fetch_provider_models(
+        state: State<'_, AppState>,
+        provider: ProviderConfig,
+    ) -> Cmd<Vec<String>> {
+        let secrets = std::iter::once(provider.api_key.clone())
+            .chain(provider.headers.values().cloned())
+            .collect::<Vec<_>>();
+        state
+            .diagnostics
+            .remember_secrets(&secrets)
+            .map_err(error)?;
         vision_client::fetch_provider_models(&provider)
             .await
-            .map_err(error)
+            .map_err(|cause| {
+                error(anyhow!(crate::diagnostics::sanitize_with_values(
+                    &format!("{cause:#}"),
+                    &secrets
+                )))
+            })
     }
     #[tauri::command]
     async fn test_provider_connection(
+        state: State<'_, AppState>,
         provider: ProviderConfig,
         model: Option<String>,
     ) -> Cmd<vision_client::ConnectionTestResult> {
+        let secrets = std::iter::once(provider.api_key.clone())
+            .chain(provider.headers.values().cloned())
+            .collect::<Vec<_>>();
+        state
+            .diagnostics
+            .remember_secrets(&secrets)
+            .map_err(error)?;
         vision_client::test_provider_connection(&provider, model.as_deref())
             .await
-            .map_err(error)
+            .map_err(|cause| {
+                error(anyhow!(crate::diagnostics::sanitize_with_values(
+                    &format!("{cause:#}"),
+                    &secrets
+                )))
+            })
     }
     #[tauri::command]
-    async fn test_model_connection(endpoint: ModelEndpoint) -> Cmd<String> {
+    async fn test_model_connection(
+        state: State<'_, AppState>,
+        endpoint: ModelEndpoint,
+    ) -> Cmd<String> {
+        let secrets = vec![endpoint.api_key.clone()];
+        state
+            .diagnostics
+            .remember_secrets(&secrets)
+            .map_err(error)?;
         vision_client::test_model_endpoint(&endpoint)
             .await
-            .map_err(error)
+            .map_err(|cause| {
+                error(anyhow!(crate::diagnostics::sanitize_with_values(
+                    &format!("{cause:#}"),
+                    &secrets
+                )))
+            })
     }
 
     #[tauri::command]
@@ -941,23 +1047,19 @@ mod desktop {
                 }));
                 let queue = QueueManager::new(store.clone())?;
                 let task_diagnostics = Arc::downgrade(&diagnostics);
-                let task_store = store.clone();
                 queue.set_diagnostic_reporter(Arc::new(move |notice| {
                     let diagnostics = task_diagnostics.upgrade()?;
-                    let record = task_store.get_video(&notice.video_id).ok().flatten();
-                    let route = task_store.resolve_stage_route(&notice.stage).ok();
                     diagnostic_result(diagnostics.record(ErrorContext {
                         module: "queue".into(),
                         stage: notice.stage,
                         raw_error: notice.raw_error,
                         video_id: Some(notice.video_id),
                         task_id: Some(notice.task_id),
-                        video_name: record.map(|v| v.filename),
-                        provider_name: route.as_ref().map(|r| r.provider.name.clone()),
-                        model_name: route.map(|r| r.endpoint.model),
                         ..Default::default()
                     }))
                 }));
+                let scheduler =
+                    SchedulerManager::new(store.clone(), queue.clone(), Some(app.handle().clone()));
                 let updater = UpdaterManager::new(store.clone(), Some(app.handle().clone()));
                 updater.set_error_callback(Some(Arc::new(|message| {
                     crate::runtime::log(crate::runtime::RuntimeLogEntry {
@@ -986,7 +1088,9 @@ mod desktop {
                     media,
                     diagnostics: diagnostics.clone(),
                     updater: updater.clone(),
+                    scheduler: scheduler.clone(),
                 });
+                scheduler.start();
                 let _ = diagnostics.record_message(
                     "app",
                     "info",
@@ -1053,6 +1157,12 @@ mod desktop {
             })
             .invoke_handler(tauri::generate_handler![
                 get_tool_status,
+                get_scheduler_status,
+                upsert_schedule_rule,
+                toggle_schedule_rule,
+                delete_schedule_rule,
+                trigger_schedule_rule_now,
+                stop_active_schedule_run,
                 get_error_analysis,
                 get_error,
                 clear_error_logs,

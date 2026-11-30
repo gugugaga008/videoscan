@@ -107,7 +107,7 @@ async fn response_text(response: reqwest::Response) -> Result<String, reqwest::E
     }
     // Missing completion marker must not turn a truncated response into a completed stage.
     if !done {
-        return Ok(json!({"error":"流式响应在完成前中断"}).to_string());
+        return Ok(json!({"error":"流式响应在完成前中断","usage":usage}).to_string());
     }
     Ok(
         json!({"model":model,"choices":[{"message":{"content":content}}],"usage":usage})
@@ -318,7 +318,49 @@ fn encode_image_data_url(path: &Path, max_width: u32, jpeg_quality: u8) -> Resul
 
 /// Each attempt owns the HTTP permit through response-body reading. Cancellation drops
 /// both send() and the body future. Backoff holds neither of the queue's channel locks.
+fn response_usage(parsed: &Value) -> TokenUsage {
+    let prompt_tokens = parsed
+        .pointer("/usage/prompt_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let completion_tokens = parsed
+        .pointer("/usage/completion_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    TokenUsage {
+        prompt_tokens,
+        completion_tokens,
+        total_tokens: parsed
+            .pointer("/usage/total_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(prompt_tokens.saturating_add(completion_tokens)),
+    }
+}
+
+fn redact_request_text(text: &str, api_key: &str, options: &VisionRequestOptions) -> String {
+    let values = std::iter::once(api_key.to_owned())
+        .chain(options.headers.values().cloned())
+        .collect::<Vec<_>>();
+    crate::diagnostics::sanitize_with_values(text, &values)
+}
 async fn request_json(
+    client: &reqwest::Client,
+    url: &str,
+    api_key: &str,
+    body: Option<&Value>,
+    options: &VisionRequestOptions,
+) -> Result<Value> {
+    request_json_inner(client, url, api_key, body, options)
+        .await
+        .map_err(|cause| {
+            if runtime::is_graceful_pause(&cause) {
+                cause
+            } else {
+                anyhow!(redact_request_text(&format!("{cause:#}"), api_key, options))
+            }
+        })
+}
+async fn request_json_inner(
     client: &reqwest::Client,
     url: &str,
     api_key: &str,
@@ -330,11 +372,13 @@ async fn request_json(
     let token = runtime::token();
     let retries = options.max_retries.min(5);
     for attempt in 0..=retries {
-        runtime::check_cancelled()?;
+        runtime::check_phase()?;
         let mut retry_after = None;
         let mut http_status = None;
+        // Account the response and close any reached budget barrier before releasing
+        // this slot to another scheduled request.
+        let permit = runtime::acquire_vlm().await?;
         let result = {
-            let _permit = runtime::acquire_vlm().await?;
             let mut request = if let Some(body) = body {
                 client.post(url).json(body)
             } else {
@@ -359,15 +403,36 @@ async fn request_json(
                 let parsed: Value = serde_json::from_str(&text).with_context(|| {
                     format!(
                         "解析模型返回 JSON 失败: {}",
-                        text.chars().take(300).collect::<String>()
+                        redact_request_text(&text, api_key, options)
+                            .chars()
+                            .take(300)
+                            .collect::<String>()
                     )
                 })?;
+                if body.is_some() {
+                    let usage = response_usage(&parsed);
+                    runtime::report_usage(
+                        usage.total_tokens,
+                        usage.total_tokens as f64 * options.price_per_million_rmb.max(0.0)
+                            / 1_000_000.0,
+                    )?;
+                }
                 if let Some(error) = parsed.get("error").filter(|error| !error.is_null()) {
                     return Err(anyhow!("模型接口报告错误：{error}"));
                 }
                 return Ok(parsed);
             }
             Ok((status, text)) => {
+                if body.is_some() {
+                    if let Ok(parsed) = serde_json::from_str::<Value>(&text) {
+                        let usage = response_usage(&parsed);
+                        runtime::report_usage(
+                            usage.total_tokens,
+                            usage.total_tokens as f64 * options.price_per_million_rmb.max(0.0)
+                                / 1_000_000.0,
+                        )?;
+                    }
+                }
                 http_status = Some(status.as_u16());
                 let reason = match status.as_u16() {
                     401 => "API Key 无效或已过期 (HTTP 401)".to_string(),
@@ -378,7 +443,13 @@ async fn request_json(
                     429 => "模型接口触发限流 (HTTP 429 Too Many Requests)".to_string(),
                     _ => format!("模型接口返回 HTTP {}", status.as_u16()),
                 };
-                let error = anyhow!("{reason}：{}", text.chars().take(600).collect::<String>());
+                let error = anyhow!(
+                    "{reason}：{}",
+                    redact_request_text(&text, api_key, options)
+                        .chars()
+                        .take(600)
+                        .collect::<String>()
+                );
                 if !(status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error()) {
                     return Err(error);
                 }
@@ -396,9 +467,12 @@ async fn request_json(
                 anyhow::Error::new(error).context("请求模型接口超时")
             }
         };
+        drop(permit);
         if attempt == retries {
             return Err(error);
         }
+        runtime::check_phase()?;
+        let graceful = runtime::graceful_token();
         let delay = options
             .retry_base_delay_ms
             .max(1)
@@ -412,11 +486,12 @@ async fn request_json(
             max_retries: retries,
             delay_ms: delay,
             http_status,
-            reason: format!("{error:#}"),
+            reason: redact_request_text(&format!("{error:#}"), api_key, options),
         });
         tokio::select! {
             biased;
             _ = token.cancelled() => return Err(anyhow!("任务已取消")),
+            _ = graceful.cancelled() => return Err(runtime::GracefulPause.into()),
             _ = tokio::time::sleep(Duration::from_millis(delay)) => {}
         }
     }
@@ -452,7 +527,7 @@ pub async fn call_vision_model_with_options(
     jpeg_quality: u8,
     options: &VisionRequestOptions,
 ) -> Result<VisionCallResult> {
-    runtime::check_cancelled()?;
+    runtime::check_phase()?;
     if endpoint.model.trim().is_empty() {
         return Err(anyhow!("请先在设置中填写视觉模型名称 (model)"));
     }
@@ -533,25 +608,11 @@ pub async fn call_vision_model_with_options(
     if content.trim().is_empty() {
         return Err(anyhow!("模型返回空文本，未保存为已完成结果"));
     }
-    let prompt_tokens = parsed
-        .pointer("/usage/prompt_tokens")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let completion_tokens = parsed
-        .pointer("/usage/completion_tokens")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let total_tokens = parsed
-        .pointer("/usage/total_tokens")
-        .and_then(Value::as_u64)
-        .unwrap_or(prompt_tokens.saturating_add(completion_tokens));
+    let usage = response_usage(&parsed);
+    let total_tokens = usage.total_tokens;
     Ok(VisionCallResult {
         content,
-        usage: TokenUsage {
-            prompt_tokens,
-            completion_tokens,
-            total_tokens,
-        },
+        usage,
         elapsed_ms: t0.elapsed().as_millis() as u64,
         model_used: parsed
             .get("model")
@@ -736,6 +797,74 @@ mod tests {
             extract_active: Arc::new(AtomicUsize::new(0)),
             vlm_active: Arc::new(AtomicUsize::new(0)),
         }
+    }
+
+    #[tokio::test]
+    async fn unsaved_draft_and_retry_errors_redact_actual_opaque_request_credentials() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for status in [400, 400, 429, 400] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let request = read_request(&mut socket).await;
+                assert!(request.contains("K_draft_a7b9"));
+                assert!(request.contains("H_draft_c2d8"));
+                respond(
+                    &mut socket,
+                    status,
+                    json!({"error":"rejected K_draft_a7b9 / H_draft_c2d8; original root cause"}),
+                )
+                .await;
+            }
+        });
+        let provider = ProviderConfig {
+            id: "draft".into(),
+            name: "unsaved provider".into(),
+            base_url: format!("http://{address}/v1"),
+            api_key: "K_draft_a7b9".into(),
+            models: vec!["vision".into()],
+            enabled: true,
+            headers: BTreeMap::from([("X-Route-Label".into(), "H_draft_c2d8".into())]),
+            ..Default::default()
+        };
+        let first = fetch_provider_models(&provider).await.unwrap_err();
+        let second = test_provider_connection(&provider, None).await.unwrap_err();
+        let route = resolve_route(
+            std::slice::from_ref(&provider),
+            &StageModelRoute {
+                provider_id: provider.id.clone(),
+                model: "vision".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let notices = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let saved = notices.clone();
+        let options = VisionRequestOptions {
+            headers: provider.headers.clone(),
+            max_retries: 1,
+            retry_base_delay_ms: 1,
+            ..Default::default()
+        };
+        let third = runtime::retry_scope(
+            Arc::new(move |notice| saved.lock().unwrap().push(notice.message())),
+            call_vision_model_with_options(&route.endpoint, "system", "user", &[], 0, 85, &options),
+        )
+        .await
+        .unwrap_err();
+        for error in [first, second, third] {
+            let raw = format!("{error:#}");
+            assert!(!raw.contains("K_draft_a7b9"));
+            assert!(!raw.contains("H_draft_c2d8"));
+            assert!(raw.contains("original root cause"));
+            assert!(raw.contains("400"));
+        }
+        let notices = notices.lock().unwrap();
+        assert_eq!(notices.len(), 1);
+        assert!(!notices[0].contains("K_draft_a7b9"));
+        assert!(!notices[0].contains("H_draft_c2d8"));
+        drop(notices);
+        server.await.unwrap();
     }
 
     #[tokio::test]

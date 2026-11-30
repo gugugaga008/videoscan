@@ -56,6 +56,47 @@ fn project(store: &AppStore, name: &str) -> ProjectRecord {
 }
 
 #[test]
+fn schedule_task_extension_migration_is_idempotent_and_receipts_survive_stale_updates_and_restart()
+{
+    let tmp = TestDir::new();
+    let source = tmp.join("legacy.mp4");
+    put(&source, b"legacy schedule source");
+    let video = record("legacy", &source, &tmp.join("work"), "default");
+    let conn = Connection::open(tmp.join("videoscan.db")).unwrap();
+    conn.execute_batch("CREATE TABLE task_queue(id TEXT PRIMARY KEY,video_id TEXT NOT NULL,project_id TEXT NOT NULL DEFAULT 'default',task_kind TEXT NOT NULL DEFAULT 'full',status TEXT NOT NULL DEFAULT 'queued',current_stage TEXT NOT NULL DEFAULT 'idle',progress REAL NOT NULL DEFAULT 0.0,position INTEGER NOT NULL DEFAULT 0,retry_count INTEGER NOT NULL DEFAULT 0,error_message TEXT,created_at TEXT NOT NULL,updated_at TEXT NOT NULL);").unwrap();
+    conn.execute("INSERT INTO task_queue(id,video_id,created_at,updated_at) VALUES('legacy-task','legacy','2026-01-01','2026-01-01')", []).unwrap();
+    drop(conn);
+    {
+        let store = AppStore::open(&tmp.0).unwrap();
+        store.upsert_video(&video).unwrap();
+        let mut task = store.get_queue_task("legacy-task").unwrap().unwrap();
+        assert_eq!(task.trigger_source, "manual");
+        assert!(task.routing_override_json.is_none());
+        assert_eq!(task.tokens_used, 0);
+        task.routing_override_json =
+            Some(serde_json::to_string(&ModelRoutingConfig::default()).unwrap());
+        task.override_vlm_workers = Some(2);
+        store.update_queue_task(&task).unwrap();
+        store.record_task_usage(&task.id, 123, 0.25).unwrap();
+        // This snapshot predates the receipt. Progress/completion must not reset billing.
+        task.status = "completed".into();
+        store.update_queue_task(&task).unwrap();
+    }
+    for _ in 0..2 {
+        let store = AppStore::open(&tmp.0).unwrap();
+        let task = store.get_queue_task("legacy-task").unwrap().unwrap();
+        assert_eq!(task.tokens_used, 123);
+        assert_eq!(task.estimated_cost_rmb, 0.25);
+        assert_eq!(task.override_vlm_workers, Some(2));
+        assert!(task.routing_override_json.is_some());
+        assert_eq!(task.trigger_source, "manual");
+        let wire = serde_json::to_value(task).unwrap();
+        assert_eq!(wire["tokensUsed"], 123);
+        assert!(wire.get("trigger_source").is_none());
+    }
+}
+
+#[test]
 fn tag_explorer_empty_selection_returns_only_two_tagged_assets_not_five_idle_assets() {
     let tmp = TestDir::new();
     let store = AppStore::open(&tmp.join("data")).unwrap();

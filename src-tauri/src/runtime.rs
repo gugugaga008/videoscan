@@ -70,7 +70,63 @@ pub fn log(entry: RuntimeLogEntry) -> Option<String> {
     sink.and_then(|sink| sink(entry))
 }
 
+/// A separate soft-stop signal, never the token used to abort an HTTP request.
+#[derive(Debug)]
+pub struct GracefulPause;
+impl std::fmt::Display for GracefulPause {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("定时任务已温和暂停，付费结果与断点已保存")
+    }
+}
+impl std::error::Error for GracefulPause {}
+pub fn is_graceful_pause(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<GracefulPause>().is_some()
+}
+pub type UsageReporter = Arc<dyn Fn(u64, f64) -> Result<()> + Send + Sync>;
+pub type PhaseCheckpoint = Arc<dyn Fn() -> Result<()> + Send + Sync>;
+#[derive(Clone)]
+pub struct TaskPolicy {
+    pub routing_override: Option<crate::models::ModelRoutingConfig>,
+    pub graceful_stop: CancellationToken,
+    pub usage_reporter: UsageReporter,
+    pub checkpoint: PhaseCheckpoint,
+}
+pub async fn policy_scope<T>(policy: TaskPolicy, future: impl Future<Output = T>) -> T {
+    TASK_POLICY.scope(policy, future).await
+}
+pub fn routing_override() -> Option<crate::models::ModelRoutingConfig> {
+    TASK_POLICY
+        .try_with(|policy| policy.routing_override.clone())
+        .ok()
+        .flatten()
+}
+pub fn report_usage(tokens: u64, cost: f64) -> Result<()> {
+    TASK_POLICY
+        .try_with(|policy| (policy.usage_reporter)(tokens, cost))
+        .unwrap_or(Ok(()))
+}
+/// Call only before a phase/new request or AFTER committing the preceding paid result.
+pub fn check_phase() -> Result<()> {
+    check_cancelled()?;
+    if let Ok(result) = TASK_POLICY.try_with(|policy| -> Result<()> {
+        (policy.checkpoint)()?;
+        if policy.graceful_stop.is_cancelled() {
+            return Err(GracefulPause.into());
+        }
+        Ok(())
+    }) {
+        result?;
+    }
+    Ok(())
+}
+pub fn graceful_token() -> CancellationToken {
+    TASK_POLICY
+        .try_with(|policy| policy.graceful_stop.clone())
+        .unwrap_or_default()
+}
+
 tokio::task_local! {
+    static TASK_POLICY: TaskPolicy;
     static CONTEXT: RuntimeContext;
     static FORCE_RESTART: bool;
     static RETRY_REPORTER: RetryReporter;
@@ -140,6 +196,8 @@ impl Drop for ChannelPermit {
 }
 
 async fn acquire(extract: bool) -> Result<ChannelPermit> {
+    check_phase()?;
+    let graceful = graceful_token();
     let Some(context) = current() else {
         return Ok(ChannelPermit {
             permit: None,
@@ -155,11 +213,10 @@ async fn acquire(extract: bool) -> Result<ChannelPermit> {
     let permit = tokio::select! {
         biased;
         _ = context.token.cancelled() => return Err(anyhow!("任务已取消")),
+        _ = graceful.cancelled() => return Err(GracefulPause.into()),
         permit = slots.acquire_owned() => permit.map_err(|_| anyhow!("并发通道已关闭"))?,
     };
-    if context.token.is_cancelled() {
-        return Err(anyhow!("任务已取消"));
-    }
+    check_phase()?;
     active.fetch_add(1, Ordering::SeqCst);
     let reporter = ACTIVITY_REPORTER.try_with(Clone::clone).ok();
     if let Some(reporter) = &reporter {
@@ -183,6 +240,45 @@ pub async fn acquire_vlm() -> Result<ChannelPermit> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn graceful_stop_interrupts_semaphore_wait_without_cancelling_http_token_or_leaking_slots(
+    ) {
+        let context = RuntimeContext {
+            token: CancellationToken::new(),
+            extract_slots: Arc::new(Semaphore::new(1)),
+            vlm_slots: Arc::new(Semaphore::new(0)),
+            extract_active: Arc::new(AtomicUsize::new(0)),
+            vlm_active: Arc::new(AtomicUsize::new(0)),
+        };
+        let observed = context.clone();
+        let soft = CancellationToken::new();
+        let policy = TaskPolicy {
+            routing_override: None,
+            graceful_stop: soft.clone(),
+            usage_reporter: Arc::new(|_, _| Ok(())),
+            checkpoint: Arc::new(|| Ok(())),
+        };
+        policy_scope(
+            policy,
+            scope(context, async {
+                let extract = acquire_extract().await.unwrap();
+                let stop = async {
+                    tokio::task::yield_now().await;
+                    soft.cancel();
+                };
+                let (result, _) = tokio::join!(acquire_vlm(), stop);
+                assert!(is_graceful_pause(&result.err().unwrap()));
+                assert!(!observed.token.is_cancelled());
+                assert!(is_graceful_pause(&check_phase().unwrap_err()));
+                drop(extract);
+            }),
+        )
+        .await;
+        assert_eq!(observed.extract_active.load(Ordering::SeqCst), 0);
+        assert_eq!(observed.vlm_active.load(Ordering::SeqCst), 0);
+        assert_eq!(observed.extract_slots.available_permits(), 1);
+    }
 
     #[tokio::test]
     async fn explicit_restart_is_scoped_and_retry_defaults_to_resume() {

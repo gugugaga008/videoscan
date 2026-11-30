@@ -1023,6 +1023,17 @@ pub struct MomentSearchHit {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct QueueTask {
+    #[serde(default = "manual_trigger_source")]
+    pub trigger_source: String,
+    #[serde(default)]
+    pub routing_override_json: Option<String>,
+    #[serde(default)]
+    pub override_vlm_workers: Option<usize>,
+    /// Receipts for requests made by this task, not usage from reused video checkpoints.
+    #[serde(default)]
+    pub tokens_used: u64,
+    #[serde(default)]
+    pub estimated_cost_rmb: f64,
     #[serde(default)]
     pub last_status_note: Option<String>,
     #[serde(default)]
@@ -1042,6 +1053,112 @@ pub struct QueueTask {
     pub created_at: String,
     pub updated_at: String,
 }
+pub fn manual_trigger_source() -> String {
+    "manual".into()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ScheduleRuleInput {
+    pub id: Option<String>,
+    pub name: String,
+    pub enabled: bool,
+    pub start_time: String,
+    pub end_time: String,
+    pub days_of_week: Vec<u32>,
+    pub scope_kind: String,
+    pub scope_value: String,
+    pub sort_order: String,
+    pub include_failed: bool,
+    pub override_model_enabled: bool,
+    pub override_routing: ModelRoutingConfig,
+    pub override_vlm_workers: Option<usize>,
+    pub max_videos_per_run: u64,
+    pub max_tokens_per_run: u64,
+    pub max_cost_rmb_per_run: f64,
+    pub consecutive_fail_limit: u32,
+}
+impl Default for ScheduleRuleInput {
+    fn default() -> Self {
+        Self {
+            id: None,
+            name: String::new(),
+            enabled: true,
+            start_time: "22:00".into(),
+            end_time: "06:00".into(),
+            days_of_week: (1..=7).collect(),
+            scope_kind: "all".into(),
+            scope_value: String::new(),
+            sort_order: "shortest_first".into(),
+            include_failed: true,
+            override_model_enabled: false,
+            override_routing: ModelRoutingConfig::default(),
+            override_vlm_workers: None,
+            max_videos_per_run: 0,
+            max_tokens_per_run: 0,
+            max_cost_rmb_per_run: 0.0,
+            consecutive_fail_limit: 3,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScheduleRule {
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+    pub start_time: String,
+    pub end_time: String,
+    pub days_of_week: Vec<u32>,
+    pub scope_kind: String,
+    pub scope_value: String,
+    pub sort_order: String,
+    pub include_failed: bool,
+    pub override_model_enabled: bool,
+    pub override_routing: ModelRoutingConfig,
+    pub override_vlm_workers: Option<usize>,
+    pub max_videos_per_run: u64,
+    pub max_tokens_per_run: u64,
+    pub max_cost_rmb_per_run: f64,
+    pub consecutive_fail_limit: u32,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScheduleRun {
+    pub id: String,
+    pub rule_id: String,
+    pub rule_name: String,
+    pub started_at: String,
+    pub ended_at: Option<String>,
+    pub status: String,
+    pub videos_queued: u64,
+    pub videos_completed: u64,
+    pub videos_failed: u64,
+    pub tokens_used: u64,
+    pub estimated_cost_rmb: f64,
+    pub stop_reason: String,
+    pub consecutive_fails: u32,
+    pub window_key: Option<String>,
+    pub window_ends_at: Option<String>,
+    pub manual_trigger: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SchedulerStatus {
+    pub enabled_rule_count: usize,
+    pub active_run: Option<ScheduleRun>,
+    pub next_trigger_at: Option<String>,
+    pub next_rule_name: Option<String>,
+    pub remaining_window_sec: Option<u64>,
+    pub rules: Vec<ScheduleRule>,
+    pub recent_runs: Vec<ScheduleRun>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BatchDeleteResult {

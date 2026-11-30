@@ -368,6 +368,18 @@ fn stage_model(
     settings: &AppSettings,
     stage: &str,
 ) -> Result<ResolvedModelRoute> {
+    // Scope wins at every stage, including resumed detail and text-only merge. Never
+    // re-resolve a scheduler task through the user's mutable global routing settings.
+    if let Some(routing) = runtime::routing_override() {
+        let route = match stage {
+            "overview" => &routing.overview,
+            "detail" => &routing.detail,
+            "merge" => &routing.merge,
+            "ask" => &routing.ask,
+            _ => return Err(anyhow!("未知模型阶段: {stage}")),
+        };
+        return store.resolve_route(route);
+    }
     let providers = store.list_providers()?;
     if !providers.is_empty() {
         let route = match stage {
@@ -424,15 +436,18 @@ fn failure<F>(
 ) where
     F: Fn(PipelineProgressEvent) + Send + Sync,
 {
-    record.status = if runtime::token().is_cancelled() {
+    let graceful = runtime::is_graceful_pause(error);
+    record.status = if graceful {
+        "paused"
+    } else if runtime::token().is_cancelled() {
         "cancelled"
     } else {
         "error"
     }
     .into();
-    record.error_message = Some(format!("{error:#}"));
+    record.error_message = (!graceful).then(|| format!("{error:#}"));
     // Never clear paid results on failure; a checkpoint-write error must remain visible too.
-    if runtime::current().is_none() {
+    if !graceful && runtime::current().is_none() {
         runtime::log(runtime::RuntimeLogEntry {
             module: "pipeline".into(),
             stage: stage.into(),
@@ -460,7 +475,7 @@ fn failure<F>(
         stage,
         0.0,
         &format!("{error:#}"),
-        "error",
+        if graceful { "info" } else { "error" },
     );
 }
 
@@ -484,7 +499,7 @@ async fn local_work<T: Send + 'static>(
     })
     .await
     .context("本地处理工作线程失败")??;
-    runtime::check_cancelled()?;
+    runtime::check_phase()?;
     Ok(result)
 }
 
@@ -637,7 +652,7 @@ where
     let mut record = load_video(store, video_id)?;
     let previous = record.clone();
     let result = async {
-        runtime::check_cancelled()?;
+        runtime::check_phase()?;
         record.status = "extracting".into();
         record.error_message = None;
         persist(store, &mut record)?;
@@ -735,6 +750,7 @@ where
         installation.committed = true;
         drop(installation);
         save_report_files(&record)?;
+        runtime::check_phase()?;
         emit_event(
             &on_progress,
             video_id,
@@ -771,7 +787,7 @@ where
 {
     let mut record = load_video(store, video_id)?;
     let result = async {
-        runtime::check_cancelled()?;
+        runtime::check_phase()?;
         if !validate_extraction(&record).await? {
             return Err(anyhow!("抽帧产物缺失或损坏，请先重新抽帧"));
         }
@@ -847,6 +863,7 @@ where
         record.status = "overview_done".into();
         record.error_message = None;
         persist(store, &mut record)?;
+        runtime::check_phase()?;
         emit_progress(
             &on_progress,
             video_id,
@@ -955,7 +972,7 @@ async fn run_detail_inner<F>(
 where
     F: Fn(PipelineProgressEvent) + Send + Sync + Clone + 'static,
 {
-    runtime::check_cancelled()?;
+    runtime::check_phase()?;
     if !overview_result_valid(record) {
         return Err(anyhow!("请先完成有效的总览分析"));
     }
@@ -994,7 +1011,7 @@ where
     // Resolve only when a request is actually needed; a paused merge does not require the
     // already-completed detail provider to remain configured.
     for (idx, segment) in segments.iter().enumerate() {
-        runtime::check_cancelled()?;
+        runtime::check_phase()?;
         let completed = if let Some(detail) = record
             .detail_results
             .iter()
@@ -1156,7 +1173,7 @@ where
             )?;
             artifacts
         };
-        runtime::check_cancelled()?;
+        runtime::check_phase()?;
         let route = stage_model(store, settings, "detail")?;
         let (system, user) = detail_prompts(
             settings,
@@ -1240,11 +1257,13 @@ where
         selected.push(detail);
         changed = true;
         persist(store, record)?;
+        runtime::check_phase()?;
     }
-    runtime::check_cancelled()?;
-    let use_llm = settings.prompts.use_llm_merge
-        && settings.model_routing.use_llm_merge
-        && !selected.is_empty();
+    runtime::check_phase()?;
+    let configured_merge = runtime::routing_override()
+        .map(|r| r.use_llm_merge)
+        .unwrap_or(settings.prompts.use_llm_merge && settings.model_routing.use_llm_merge);
+    let use_llm = configured_merge && !selected.is_empty();
     if !use_llm {
         record.enriched = Some(fallback_merge(&overview, &selected));
     } else {
@@ -1389,7 +1408,7 @@ where
     F: Fn(PipelineProgressEvent) + Send + Sync + Clone + 'static,
 {
     let start = Instant::now();
-    runtime::check_cancelled()?;
+    runtime::check_phase()?;
     let mut record = load_video(store, video_id)?;
     if runtime::is_forced_restart() || !validate_extraction(&record).await? {
         record = run_stage_extract(store, settings, video_id, on_progress.clone()).await?;
@@ -1403,6 +1422,7 @@ where
             "info",
         );
     }
+    runtime::check_phase()?;
     if runtime::is_forced_restart() || !overview_result_valid(&record) {
         record = run_stage_overview(store, settings, video_id, on_progress.clone()).await?;
     } else {
@@ -1415,6 +1435,7 @@ where
             "info",
         );
     }
+    runtime::check_phase()?;
     if settings.auto_run_detail_pass && settings.concurrency.auto_run_detail_pass {
         record =
             run_stage_detail_and_enrich(store, settings, video_id, on_progress.clone()).await?;

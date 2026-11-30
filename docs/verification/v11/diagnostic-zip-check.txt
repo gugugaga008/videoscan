@@ -1,0 +1,7 @@
+PASS actual desktop diagnostic ZIP: Markdown + errors + snapshot + allowlisted JSONL
+PASS saved and UNSAVED draft API keys / custom-header values absent from every extracted text entry
+PASS database, backup and installer binaries excluded
+Entry: diagnosis-report.md
+Entry: errors.json
+Entry: system-snapshot.json
+Entry: logs/videoscan-2026-12-01.jsonl

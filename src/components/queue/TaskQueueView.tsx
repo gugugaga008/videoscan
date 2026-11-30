@@ -1,8 +1,8 @@
-import { useEffect, useMemo, useRef, useState } from "react";
-import { AlertCircle, AlertTriangle, ArrowDown, ArrowUp, ArrowUpToLine, ChevronDown, ChevronRight, Cpu, Film, Pause, Play, RotateCcw, Trash2, X, Zap } from "lucide-react";
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
+import { AlertCircle, AlertTriangle, ArrowDown, ArrowUp, ArrowUpToLine, ChevronDown, ChevronRight, Moon, Cpu, Film, Pause, Play, RotateCcw, Trash2, X, Zap } from "lucide-react";
 import { api } from "../../api";
 import { useI18n } from "../../i18n";
-import { fmtClock, videoTitle, type AppSettings, type PipelineProgressEvent, type ProjectSummary, type ProviderConfig, type QueueSnapshot, type QueueTask, type ReorderDirection, type VideoRecord } from "../../types";
+import { fmtClock, videoTitle, type SchedulerStatus, type AppSettings, type PipelineProgressEvent, type ProjectSummary, type ProviderConfig, type QueueSnapshot, type QueueTask, type ReorderDirection, type VideoRecord } from "../../types";
 import { EmptyState, ErrorNotice, ProgressBar, Spinner, StatusBadge } from "../common/UI";
 import { SafeImage } from "../common/SafeImage";
 import { frontendErrorText, sanitizeFrontendError } from "../common/frontendErrors";
@@ -10,15 +10,21 @@ import { estimateAnalysis } from "../settings/estimate";
 import { ProcessingAnimStage } from "./ProcessingAnimStage";
 import { QueueErrorDetails } from "./QueueErrorDetails";
 import { belongsToTask, stablePreview } from "./progress";
+const ScheduledAnalysisView=lazy(()=>import("./ScheduledAnalysisView").then(module=>({default:module.ScheduledAnalysisView})));
+import { SchedulerPill } from "./SchedulerPill";
+import { scheduleMessages } from "./scheduleMessages";
 import { diagnoseTaskError, retrySecondsRemaining, taskErrorSummary, taskRetryState, type RetryState } from "./taskErrors";
 
 interface Props {
   snapshot: QueueSnapshot; videos: VideoRecord[]; projects: ProjectSummary[];
   settings: AppSettings; providers: ProviderConfig[]; events: PipelineProgressEvent[];
+  navigationTarget?:string;scheduler:SchedulerStatus|null;onSchedulerRefresh:()=>Promise<void>;onSaveSettings:(settings:AppSettings)=>Promise<void>;
   onRefresh: () => Promise<void>; onNotify: (message: string) => void; onNavigate: (target: string) => void;
 }
-export function TaskQueueView({ snapshot, videos, projects, settings, providers, events, onRefresh, onNotify, onNavigate }: Props) {
-  const { t } = useI18n();
+export function TaskQueueView({ navigationTarget,scheduler,onSchedulerRefresh,onSaveSettings, snapshot, videos, projects, settings, providers, events, onRefresh, onNotify, onNavigate }: Props) {
+  const { t } = useI18n(scheduleMessages);
+  const [mode,setMode]=useState<"live"|"schedule">("live");
+  useEffect(()=>{const target=navigationTarget?.split(/[?:]/)[1];if(target==="schedule"||target==="live")setMode(target);},[navigationTarget]);
   const [filter, setFilter] = useState("all");
   const [focus, setFocus] = useState<string | null>(null);
   const [collapsedFocus, setCollapsedFocus] = useState<string | null>(null);
@@ -74,12 +80,13 @@ export function TaskQueueView({ snapshot, videos, projects, settings, providers,
   };
   const focusTask = (id: string) => { setFocus(id); setCollapsedFocus(null); };
   return <section className="main-view task-queue-view">
-    <header className="page-topbar"><div className="queue-container queue-topbar"><div><h1><Zap size={19}/>{t("queue.title")}</h1><p>{t("queue.subtitle")}</p></div><div className="actions">
+    <header className="page-topbar"><div className="queue-container queue-topbar"><div><h1><Zap size={19}/>{t("queue.title")}</h1><p>{t("queue.subtitle")}</p></div><div className="actions">{mode==="live"&&<>
       <button className="btn btn-sm" disabled={batchBusy || !!busy.size || !tasks.some(task => ["running", "queued"].includes(task.status))} onClick={() => void batch(tasks.filter(task => ["running", "queued"].includes(task.status)), api.pauseQueueTask)}><Pause size={13}/>{t("queue.pauseAll")}</button>
       <button className="btn btn-sm" disabled={batchBusy || !!busy.size || !tasks.some(task => task.status === "paused")} onClick={() => void batch(tasks.filter(task => task.status === "paused"), api.resumeQueueTask)}><Play size={13}/>{t("queue.resumeAll")}</button>
       <button className="btn btn-sm btn-soft" disabled={batchBusy || !!busy.size || !tasks.some(task => task.status === "failed")} onClick={() => void batch(tasks.filter(task => task.status === "failed"), api.retryQueueTask)}><RotateCcw size={13}/>{t("queue.retryFailed")}</button>
-    </div></div></header>
-    <div className="scroll-pane"><div className="queue-container">
+    </>}</div></div></header>
+    <div className="queue-secondary-nav queue-container"><div className="mode-tabs">{(["live","schedule"] as const).map(tab=><button className={`mode-tab ${mode===tab?"active":""}`} key={tab} onClick={()=>{setMode(tab);onNavigate(`queue:${tab}`);}}>{tab==="live"?<Zap size={14}/>:<Moon size={14}/>} {t(tab==="live"?"schedule.realtime":"schedule.title")}</button>)}</div><SchedulerPill status={scheduler} onClick={()=>{setMode("schedule");onNavigate("queue:schedule");}}/></div>
+    {mode==="live"?<><div className="scroll-pane"><div className="queue-container">
       <ErrorNotice error={error} onRetry={() => { void onRefresh().then(() => setError(null)).catch(failure => setError(frontendErrorText(failure))); }}/>
       <div className="slots-grid">{[{ title: "queue.extractSlots", running: snapshot.extractRunning, limit: snapshot.extractLimit, icon: Cpu }, { title: "queue.vlmSlots", running: snapshot.vlmRunning, limit: snapshot.vlmLimit, icon: Zap }].map(({ title, running: count, limit, icon: Icon }) => <div className="slot-card" key={title}><div className="slot-card-heading"><span><Icon size={15}/>{t(title)}</span><strong className="mono accent-text">{t("queue.running", { running: count, limit })}</strong></div><div className="slot-pills">{Array.from({ length: Math.max(1, limit) }, (_, index) => <span key={index} className={`slot-pill ${index < count ? "busy" : ""}`}/>)}</div></div>)}
         <div className="slot-card"><div className="slot-card-heading"><span>{t("queue.estimate")}</span><strong className="mono success-text">{t("queue.estimatedCost", { tokens: Math.ceil(estimates.tokens).toLocaleString(), cost: estimates.cost.toFixed(3) })}</strong></div><div className="small text-muted" title={t("queue.estimateHint")}>{t("queue.eta", { time: fmtClock(estimates.seconds / Math.max(1, snapshot.vlmLimit)) })}</div></div>
@@ -124,6 +131,7 @@ export function TaskQueueView({ snapshot, videos, projects, settings, providers,
       <section className="card event-log-card"><button className="event-log-toggle" aria-expanded={logsOpen} onClick={() => setLogsOpen(value => !value)}>{logsOpen ? <ChevronDown size={15}/> : <ChevronRight size={15}/>}<strong>{t("queue.eventLog")}</strong><span className="badge badge-muted">{focusedEvents.length}</span></button>{logsOpen && <div className="event-log">{focusedEvents.length ? focusedEvents.slice(-50).reverse().map((event, index) => <div className={`event-log-line ${event.level}`} key={`${event.timestamp}-${index}`}><time className="mono">{new Date(event.timestamp).toLocaleTimeString()}</time><span className="mono">{event.stage}</span><span>{sanitizeFrontendError(event.message)}</span></div>) : <p className="text-muted">{t("queue.noEvents")}</p>}</div>}</section>
     </div></div>
     {errorTask && <QueueErrorDetails key={errorTask.id} task={errorTask} video={videoMap.get(errorTask.videoId)} settings={settings} providers={providers} events={taskEvents.get(errorTask.id) ?? []} busy={busy.has(errorTask.id) || batchBusy} onRetry={() => { void execute(errorTask.id, () => api.retryQueueTask(errorTask.id)).then(ok => { if (ok) setErrorTaskId(null); }); }} onClose={() => setErrorTaskId(null)} onNavigate={onNavigate} onNotify={onNotify}/>}
+    </>:<Suspense fallback={<div className="schedule-loading"><Spinner/>{t("common.loading")}</div>}><ScheduledAnalysisView status={scheduler} settings={settings} projects={projects} providers={providers} onRefresh={onSchedulerRefresh} onSaveSettings={onSaveSettings} onNavigate={onNavigate} onNotify={onNotify}/></Suspense>}
   </section>;
 }
 function RetryCountdown({ retry }: { retry: RetryState }) {

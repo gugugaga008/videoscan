@@ -122,6 +122,15 @@ pub struct ErrorClassification {
 pub fn sanitize_secrets(input: &str) -> String {
     SecretRedactor::default().text(input, 0)
 }
+/// Request-scoped redaction also covers unsaved provider drafts and credentials
+/// replaced while an HTTP request was in flight. Keep causes, mask only their values.
+pub fn sanitize_with_values(input: &str, values: &[String]) -> String {
+    let mut redactor = SecretRedactor::default();
+    for value in values {
+        redactor.add(value);
+    }
+    redactor.text(input, 0)
+}
 
 #[derive(Default)]
 struct SecretRedactor {
@@ -992,6 +1001,19 @@ impl Diagnostics {
             }
         }
     }
+    /// Remember ephemeral connection-test credentials even when the user discards
+    /// the provider draft. Values stay in memory only; no plaintext registry is written.
+    pub fn remember_secrets(&self, values: &[String]) -> Result<()> {
+        let mut state = self.lock()?;
+        let mut redactor = SecretRedactor {
+            secrets: state.known_secrets.clone(),
+        };
+        for value in values {
+            redactor.add(value);
+        }
+        state.known_secrets = redactor.secrets;
+        Ok(())
+    }
     pub fn run_maintenance(&self) -> Result<usize> {
         let mut state = self.lock()?;
         self.store.with_connection(|conn| {
@@ -1158,6 +1180,7 @@ impl Diagnostics {
             "diagnosticMaintenanceError": state.maintenance_error,
             "security": { "redacted": true, "databaseIncluded": false, "backupsIncluded": false,
                 "logRetentionDays": LOG_RETENTION_DAYS, "maxLogFileBytes": MAX_LOG_BYTES,
+                "rawQueueMessagesExcluded":true,
                 "queueActivitySource": "SQLite task states (runtime semaphore usage is not sampled)" }
         }), 0, false);
         let analysis = analyze_errors(&errors, days, 30);
@@ -1331,11 +1354,26 @@ fn enrich_error(conn: &Connection, config: &ConfigSnapshot, item: &mut ErrorLogI
         "ask" => "ask",
         _ => return Ok(()),
     };
-    if let Some(route) = config
-        .settings
-        .get("modelRouting")
-        .and_then(|v| v.get(route))
-    {
+    // A scheduled task may intentionally use a different provider/model than the
+    // global settings. Resolve from its persisted, task-local route before falling
+    // back to the default; malformed task routing must not falsely name another model.
+    let task_routing = if let Some(id) = item.task_id.as_deref() {
+        conn.query_row(
+            "SELECT routing_override_json FROM task_queue WHERE id=?1",
+            [id],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()
+        .context("读取诊断任务专属路由失败")?
+        .flatten()
+        .map(|raw| serde_json::from_str::<Value>(&raw).unwrap_or_else(|_| json!({})))
+    } else {
+        None
+    };
+    let routing = task_routing
+        .as_ref()
+        .or_else(|| config.settings.get("modelRouting"));
+    if let Some(route) = routing.and_then(|v| v.get(route)) {
         if item.model_name.is_none() {
             item.model_name = route
                 .get("model")
@@ -1354,6 +1392,7 @@ fn enrich_error(conn: &Connection, config: &ConfigSnapshot, item: &mut ErrorLogI
                 })
                 .and_then(|p| p.get("name"))
                 .and_then(Value::as_str)
+                .or(provider_id)
                 .map(str::to_owned);
         }
     }
@@ -1665,7 +1704,7 @@ fn diagnostic_destination(path: &Path) -> Result<PathBuf> {
     Ok(destination)
 }
 fn queue_snapshot(conn: &Connection, settings: &Value) -> Result<Value> {
-    let mut stmt = conn.prepare("SELECT json_object('id',id,'videoId',video_id,'projectId',project_id,'taskKind',task_kind,'status',status,'currentStage',current_stage,'progress',progress,'position',position,'retryCount',retry_count,'errorMessage',error_message,'lastStatusNote',last_status_note,'errorCategory',error_category,'errorId',error_id,'createdAt',created_at,'updatedAt',updated_at) FROM task_queue ORDER BY position,id")?;
+    let mut stmt = conn.prepare("SELECT json_object('id',id,'videoId',video_id,'projectId',project_id,'taskKind',task_kind,'status',status,'currentStage',current_stage,'progress',progress,'position',position,'retryCount',retry_count,'errorMessage',CASE WHEN error_message IS NULL THEN NULL ELSE '原始队列错误未打包，完整脱敏根因见 errors.json / errorId' END,'lastStatusNote',NULL,'errorCategory',error_category,'errorId',error_id,'createdAt',created_at,'updatedAt',updated_at) FROM task_queue ORDER BY position,id")?;
     let raw = stmt
         .query_map([], |r| r.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;

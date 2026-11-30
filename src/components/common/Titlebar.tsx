@@ -3,17 +3,19 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { Settings2, CircleHelp, Maximize, Minimize, Minus, Moon, Search, Sun, Monitor, X } from "lucide-react";
 import { api } from "../../api";
 import { useI18n } from "../../i18n";
-import type { AppearanceSettings } from "../../types";
+import { SchedulerPill } from "../queue/SchedulerPill";
+import type { SchedulerStatus, AppearanceSettings } from "../../types";
 import { VersionBadge } from "./VersionBadge";
 import { BrandLogo } from "./BrandLogo";
 import { errorText } from "./UI";
 
 interface Props {
+  scheduler?:SchedulerStatus|null;onSchedule?:()=>void;
   breadcrumb: string[]; running: number; appearance: AppearanceSettings;
   onSearch: () => void; onQueue: () => void; onGuide: () => void; onUpdater?:()=>void;hasUpdate?:boolean;
   onAppearance: (next: Partial<AppearanceSettings>) => void; onNotify: (message: string) => void;
 }
-export function Titlebar({ hasUpdate,onUpdater, breadcrumb, running, appearance, onSearch, onQueue, onGuide, onAppearance, onNotify }: Props) {
+export function Titlebar({ scheduler,onSchedule, hasUpdate,onUpdater, breadcrumb, running, appearance, onSearch, onQueue, onGuide, onAppearance, onNotify }: Props) {
   const { t, language } = useI18n();
   const [maximized, setMaximized] = useState(false);
   useEffect(() => {
@@ -40,6 +42,7 @@ export function Titlebar({ hasUpdate,onUpdater, breadcrumb, running, appearance,
     </div>
     <div className="titlebar-center"><button className="spotlight-trigger" onClick={onSearch} title={t("title.searchHint")}><span className="spotlight-trigger-left"><Search size={14}/><span>{t("title.search")}</span></span><kbd className="kbd">Ctrl + K</kbd></button></div>
     <div className="titlebar-right">
+      {onSchedule&&<SchedulerPill status={scheduler??null} onClick={onSchedule}/>}
       {running > 0 && <button className="live-pill" onClick={onQueue}><span className="pulse-dot"/>{t("title.running", { count: running })}</button>}
       <button className="btn btn-sm quick-language" onClick={() => onAppearance({ language: language === "zh-CN" ? "en-US" : "zh-CN" })}>{t("title.language")}</button>
       <button className="btn btn-sm quick-theme" onClick={() => onAppearance({ theme: theme === "dark" ? "light" : theme === "light" ? "system" : "dark" })} title={t(`theme.${theme}`)}><ThemeIcon size={13}/><span>{t(`theme.${theme}Short`)}</span></button>

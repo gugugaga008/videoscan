@@ -87,6 +87,106 @@ fn insert_legacy_error(
 }
 
 #[test]
+fn discarded_draft_and_legacy_queue_messages_never_leak_after_rotation_and_restart() {
+    let (tmp, store, diagnostics) = fixture();
+    let draft = ["K_draft_a7b9".to_owned(), "H_draft_c2d8".to_owned()];
+    diagnostics.remember_secrets(&draft).unwrap();
+    diagnostics
+        .record(ErrorContext::new(
+            "provider",
+            "HTTP 400 rejected K_draft_a7b9 / H_draft_c2d8; retained root cause",
+        ))
+        .unwrap();
+    let source = tmp.join("legacy.mp4");
+    fs::write(&source, b"legacy queue fixture").unwrap();
+    let video = store
+        .import_videos(&[source.to_string_lossy().into_owned()], "default", false)
+        .unwrap()
+        .imported
+        .remove(0);
+    let mut task = store.enqueue_tasks(&[video.id], "full").unwrap().remove(0);
+    task.status = "failed".into();
+    task.error_message = Some("echo K_old_opaque / H_old_opaque".into());
+    task.last_status_note = Some("retry K_old_opaque / H_old_opaque".into());
+    store.update_queue_task(&task).unwrap();
+    provider(&store, "K_new_opaque", "H_new_opaque");
+    drop(diagnostics);
+    let restarted = Diagnostics::new(store.clone(), None);
+    let destination = tmp.join("restart-diagnostics.zip");
+    restarted.export_diagnostic_report(&destination, 7).unwrap();
+    let mut archive = zip::ZipArchive::new(File::open(&destination).unwrap()).unwrap();
+    let mut combined = String::new();
+    for index in 0..archive.len() {
+        let mut entry = archive.by_index(index).unwrap();
+        let mut text = String::new();
+        entry.read_to_string(&mut text).unwrap();
+        combined.push_str(&text);
+    }
+    assert_absent(
+        &combined,
+        &[
+            "K_draft_a7b9",
+            "H_draft_c2d8",
+            "K_old_opaque",
+            "H_old_opaque",
+            "K_new_opaque",
+            "H_new_opaque",
+        ],
+    );
+    assert!(combined.contains("retained root cause"));
+    assert!(combined.contains("rawQueueMessagesExcluded"));
+    assert!(
+        store
+            .get_queue_task(&task.id)
+            .unwrap()
+            .unwrap()
+            .error_message
+            .unwrap()
+            .contains("K_old_opaque"),
+        "legacy row remains private and unmodified; export is fail-closed"
+    );
+}
+
+#[test]
+fn scheduled_failure_metadata_uses_persisted_task_routing_not_global_defaults() {
+    let (tmp, store, diagnostics) = fixture();
+    let provider = provider(&store, "night-key-secret", "night-header-secret");
+    let source = tmp.join("a.mp4");
+    fs::write(&source, b"diagnostic metadata fixture").unwrap();
+    let video = store
+        .import_videos(&[source.to_string_lossy().into_owned()], "default", false)
+        .unwrap()
+        .imported
+        .remove(0);
+    let mut task = store
+        .enqueue_tasks(&[video.id.clone()], "full")
+        .unwrap()
+        .remove(0);
+    let mut routing = store.load_settings().model_routing;
+    routing.overview.provider_id = provider.id.clone();
+    routing.overview.model = "night-only-model".into();
+    task.routing_override_json = Some(serde_json::to_string(&routing).unwrap());
+    store.update_queue_task(&task).unwrap();
+    let item = diagnostics
+        .record(ErrorContext {
+            stage: "overview".into(),
+            task_id: Some(task.id),
+            video_id: Some(video.id),
+            ..ErrorContext::new(
+                "queue",
+                "HTTP 401 caused by night-key-secret / night-header-secret",
+            )
+        })
+        .unwrap();
+    assert_eq!(item.provider_name.as_deref(), Some(provider.name.as_str()));
+    assert_eq!(item.model_name.as_deref(), Some("night-only-model"));
+    assert_absent(
+        &item.raw_error,
+        &["night-key-secret", "night-header-secret"],
+    );
+}
+
+#[test]
 fn sanitizer_masks_bearer_sk_json_headers_and_nested_escaped_json() {
     let secrets = [
         "sk-short",

@@ -1,0 +1,122 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.80s
+     Running unittests src\lib.rs (src-tauri\target\debug\build\videoscan/6fe4369f3263cd3a\out\videoscan_lib-6fe4369f3263cd3a.exe)
+
+running 103 tests
+test ask_video::tests::timestamps_are_deduplicated_and_validated ... ok
+test diagnostics::tests::classifier_covers_required_categories_statuses_chinese_advice_and_targets ... ok
+test diagnostics::tests::export_fragment_edges_mask_a_newly_configured_key_split_across_legacy_pieces ... ok
+test frame_picker::tests::test_timecode_formatting ... ok
+test media_server::tests::codec_container_bit_depth_and_audio_compatibility ... ok
+test media_server::tests::ranges_are_bounded_and_reject_invalid_or_multiple_ranges ... ok
+test diagnostics::tests::sanitizer_scrubs_url_userpass_all_query_values_and_fragments ... ok
+test diagnostics::tests::configured_opaque_values_are_masked_before_json_and_token_rewrites ... ok
+test frame_picker::tests::test_diff_scores_and_binning ... ok
+test runtime::tests::channels_are_independent_and_waiting_is_cancellable ... ok
+test runtime::tests::explicit_restart_is_scoped_and_retry_defaults_to_resume ... ok
+test runtime::tests::graceful_stop_interrupts_semaphore_wait_without_cancelling_http_token_or_leaking_slots ... ok
+test diagnostics::tests::sanitizer_masks_bearer_sk_json_headers_and_nested_escaped_json ... ok
+test ffmpeg_installer::tests::installer_extracts_only_expected_executables ... ok
+test diagnostics::tests::aggregation_uses_entire_window_not_recent_limit_and_clear_returns_count ... ok
+test frame_picker::tests::test_cancellation_interrupts_blocking_ffmpeg_stdout ... ok
+test queue_manager::tests::failed_task_keeps_complete_error_causes_and_basic_category ... ok
+test queue_manager::tests::delete_and_dispatch_race_never_deletes_a_newly_claimed_video ... ok
+test diagnostics::tests::startup_and_next_day_cleanup_keep_14_dates_and_only_remove_allowlisted_plain_logs ... ok
+test media_server::tests::real_http_authorization_range_head_suffix_and_416 ... ok
+test diagnostics::tests::scheduled_failure_metadata_uses_persisted_task_routing_not_global_defaults ... ok
+test scheduler::tests::actual_video_completion_reaches_limit_but_queued_count_does_not_stop_before_dispatch ... ok
+test queue_manager::tests::running_a_does_not_block_moving_and_deleting_b_and_nonforce_skips_only_a ... ok
+test scheduler::tests::friday_and_sunday_windows_use_yesterdays_weekday_and_exclusive_end ... ok
+test diagnostics::tests::rotation_uses_20_mib_cap_and_monotonically_increasing_daily_shards ... ok
+test queue_manager::tests::pause_cancels_running_token_and_resume_preserves_checkpoint ... ok
+test queue_manager::tests::installer_guard_blocks_new_claims_enqueue_and_resume_and_releases_on_failure ... ok
+test scheduler::tests::a_deleted_folder_does_not_starve_a_later_valid_rule_in_the_same_window ... ok
+test queue_manager::tests::running_worker_snapshot_keeps_new_project_on_video_and_queue_completion ... ok
+test diagnostics::tests::recording_preserves_full_causes_and_masks_live_disabled_provider_headers_everywhere ... ok
+test queue_manager::tests::forced_delete_waits_for_real_exit_and_leaves_other_videos_dispatchable ... ok
+test queue_manager::tests::progress_throttles_writes_and_stream_chunks_never_write_even_for_stage_or_warning ... ok
+test scheduler::tests::validates_all_day_weekday_scope_routing_and_finite_sqlite_budget_ranges ... ok
+test scheduler::tests::folder_scope_uses_real_path_components_and_project_scope_follows_moves ... ok
+test scheduler::tests::install_guard_scheduled_enqueue_disable_delete_and_manual_stop_are_scoped ... ok
+test store::store_tests::conditional_cover_and_metadata_patches_preserve_concurrent_analysis_and_reject_stale_paths ... ok
+test scheduler::tests::pause_all_or_installer_pause_does_not_report_an_unfinished_run_as_completed_or_resurrect_it ... ok
+test scheduler::tests::persistent_window_key_deduplicates_restart_sleep_and_allows_other_rules_after_completion ... ok
+test store::store_tests::global_search_returns_ocr_and_moments_with_seek_times_and_scopes ... ok
+test store::store_tests::cleanup_preserves_frames_used_as_cover_and_rejects_external_artifact_deletion ... ok
+test store::store_tests::chats_and_custom_presets_persist_update_and_clear_without_editing_builtins ... ok
+test diagnostics::tests::error_table_ddl_is_idempotent_and_each_write_caps_rows_at_2000 ... ok
+test scheduler::tests::candidates_filter_conflicts_missing_completed_and_sort_then_truncate ... ok
+test scheduler::tests::override_routing_applies_to_overview_detail_and_streaming_merge_and_counts_only_new_receipts ... ok
+test store::store_tests::fingerprint_import_duplicates_and_relocation_preserve_paid_analysis ... ok
+test store::store_tests::provider_routes_resolve_endpoint_headers_and_pricing_and_guard_deleted_references ... ok
+test updater::tests::github_releases_select_x64_exe_or_msi_and_api_digest ... ok
+test store::store_tests::queue_progress_is_one_row_and_cannot_change_a_paused_or_deleted_task ... ok
+test diagnostics::tests::diagnostic_io_follows_live_store_across_migrated_and_fresh_directory_switches ... ok
+test store::store_tests::projects_tags_and_search_indexes_stay_in_sync_through_edit_merge_rename_delete ... ok
+test store::store_tests::durable_queue_reorder_recovery_retry_and_fk_cascades ... ok
+test clip_exporter::tests::real_ffmpeg_lossless_clip_has_expected_duration ... ok
+test store::store_tests::stale_worker_writes_preserve_project_moves_and_cannot_resurrect_deleted_videos ... ok
+test store::store_tests::tag_explorer_empty_selection_returns_only_two_tagged_assets_not_five_idle_assets ... ok
+test scheduler::tests::real_completion_order_resets_consecutive_failures_and_circuit_cancels_only_scheduled_run ... ok
+test updater::tests::msi_and_nsis_arguments_are_separate_safe_argv_without_shell_execution ... ok
+test updater::tests::mirrors_are_idempotent_and_switch_without_double_wrapping ... ok
+test store::store_tests::legacy_schema_and_settings_migrate_idempotently_without_losing_records ... ok
+test updater::tests::arbitrary_installer_paths_and_forged_disk_receipts_are_rejected ... ok
+test updater::tests::semver_order_not_lexicographic_and_build_does_not_change_precedence ... ok
+test updater::tests::settings_default_and_camel_case_are_backward_compatible ... ok
+test store::store_tests::schedule_task_extension_migration_is_idempotent_and_receipts_survive_stale_updates_and_restart ... ok
+test updater::tests::strict_repo_and_manifest_validation ... ok
+test updater::tests::unsafe_urls_and_numeric_loopback_aliases_are_rejected ... ok
+test vision_client::tests::cancellation_drops_a_stalled_response_body_and_releases_http_slot ... ok
+test vision_client::tests::invalid_url_and_empty_remote_key_fail_before_encoding_or_network ... ok
+test updater::tests::has_active_reports_operation_and_download_but_does_not_cancel_idle ... ok
+test vision_client::tests::permanent_auth_and_model_errors_fail_without_backoff_or_retry_notice ... ok
+test vision_client::tests::retry_notice_is_delivered_before_sleep_and_backoff_holds_no_http_slot ... ok
+test vision_client::tests::routes_are_provider_specific_and_cost_uses_provider_price ... ok
+test vision_client::tests::streaming_preserves_split_utf8_usage_and_real_chunks ... ok
+test vision_client::tests::test_extract_json_fenced ... ok
+test vision_client::tests::test_extract_json_raw ... ok
+test vision_client::tests::test_url_normalization ... ok
+test updater::tests::hardlinked_installer_is_rejected_even_when_hash_matches_receipt ... ok
+test updater::tests::check_only_advertises_cache_after_rehash_and_rejects_tampering ... ok
+test updater::tests::each_redirect_is_checked_and_unsafe_hop_is_never_requested ... ok
+test vision_client::tests::unsaved_draft_and_retry_errors_redact_actual_opaque_request_credentials ... ok
+test updater::tests::corrupted_cached_download_is_rehashed_and_fetched_again ... ok
+test store::store_tests::zip_backup_contains_consistent_database_configuration_tags_and_reports ... ok
+test updater::tests::hash_mismatch_deletes_tmp_never_publishes_and_reports_diagnostic_error ... ok
+test updater::tests::local_http_manifest_and_relative_redirect_are_supported ... ok
+test updater::tests::placeholder_and_404_are_not_reported_as_latest ... ok
+test vision_client::tests::retries_headers_model_list_and_connection_test ... ok
+test updater::tests::no_manifest_hash_still_requires_receipt_and_rejects_same_size_tampering ... ok
+test updater::tests::junction_updates_directory_never_writes_outside_data_root ... ok
+test updater::tests::local_msi_cache_upgrades_expected_sha_and_rejects_a_changed_manifest_hash ... ok
+test updater::tests::restart_cannot_turn_a_disk_file_into_a_trusted_receipt ... ok
+test store::store_tests::directory_switch_failure_keeps_live_database_and_non_migration_carries_only_configuration ... ok
+test scheduler::tests::candidate_sort_modes_are_deterministic_with_failed_first_and_creation_time_ordering ... ok
+test store::store_tests::bootstrap_custom_root_verified_migration_and_cleanup_protect_deliverables ... ok
+test updater::tests::stream_download_progress_cache_and_prepare_are_receipt_bound ... ok
+test updater::tests::local_stream_cancel_cleans_tmp_and_a_new_download_can_start ... ok
+test diagnostics::tests::diagnostics_write_failures_return_without_recursive_logging_and_corrupt_logs_fail_closed ... ok
+test diagnostics::tests::discarded_draft_and_legacy_queue_messages_never_leak_after_rotation_and_restart ... ok
+test scheduler::tests::window_end_pauses_only_run_queued_tasks_and_commits_current_paid_overview_without_cancel ... ok
+test diagnostics::tests::export_is_valid_zip_double_sanitizes_legacy_rows_logs_and_contains_no_database_or_backups ... ok
+test frame_picker::tests::real_ffmpeg_fast_cover_and_seek_fallback ... ok
+test vision_client::tests::timeout_is_retried_and_backoff_can_be_cancelled ... ok
+test queue_manager::tests::forced_delete_timeout_preserves_live_video_but_deletes_idle_batch_member ... ok
+test media_server::tests::real_hevc_10bit_proxy_is_deduplicated_validated_and_playable ... ok
+test scheduler::tests::token_or_cost_budget_is_applied_on_response_before_next_phase_without_double_charging_resume ... ok
+test pipeline::tests::test_end_to_end_coarse_to_fine_pipeline ... ok
+
+test result: ok. 103 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 13.89s
+
+     Running unittests src\main.rs (src-tauri\target\debug\build\videoscan/5ef595a79410c6c2\out\videoscan-5ef595a79410c6c2.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests videoscan_lib
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

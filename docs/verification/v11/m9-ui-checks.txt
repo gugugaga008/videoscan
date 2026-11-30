@@ -1,0 +1,14 @@
+PASS folder and project scopes respect separators, case, and folder boundaries
+PASS status filters include queued/running and resumable failures
+PASS duration boundaries are exact; unknown durations do not leak into ranges
+PASS favorite, AND-tag and search filters compose without changing the source list
+PASS select-all and retained selection contain only currently visible IDs
+PASS retry notices produce live, nonnegative countdowns and clear after response or stage changes
+PASS task error categories preserve the full reason and point to actionable settings
+PASS stream chunks merge losslessly, stay per-task, and final snapshots replace partial JSON
+PASS temporary extraction/detail paths are rejected; data URLs and committed paths survive
+PASS frontend reports redact known keys, headers, JSON credentials and URL tokens
+PASS missing M8 IPC and rejected reports never claim persistence or reject recursively
+PASS main Chinese/English keys and interpolation variables are complete and identical
+PASS source red lines: no demo state/catalog/CSS and no bare img outside SafeImage
+v1.1 frontend verification: 13 checks passed

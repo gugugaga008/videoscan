@@ -1,0 +1,2 @@
+    Checking videoscan v1.1.0 (E:\tools\videoScan\src-tauri)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 6.61s

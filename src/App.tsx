@@ -2,7 +2,7 @@ import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } fro
 import { AlertCircle, ArrowRightLeft, CheckCircle2, FolderInput, RefreshCw, Trash2, X } from "lucide-react";
 import { api } from "./api";
 import { setLanguage, useI18n } from "./i18n";
-import { videoTitle, type UpdateCheckResult, type AppearanceSettings, type AppSettings, type BatchDeleteResult, type FfmpegInstallProgress, type ImportResult, type MainPage, type PipelineProgressEvent, type ProjectSummary, type PromptPreset, type ProviderConfig, type QueueSnapshot, type ToolStatus, type VideoRecord } from "./types";
+import { videoTitle, type SchedulerStatus, type UpdateCheckResult, type AppearanceSettings, type AppSettings, type BatchDeleteResult, type FfmpegInstallProgress, type ImportResult, type MainPage, type PipelineProgressEvent, type ProjectSummary, type PromptPreset, type ProviderConfig, type QueueSnapshot, type ToolStatus, type VideoRecord } from "./types";
 import { BrandLogo } from "./components/common/BrandLogo";
 import { ErrorBoundary } from "./components/common/ErrorBoundary";
 import { frontendErrorText, reportFrontendFailure, sanitizeFrontendError, setFrontendSecrets } from "./components/common/frontendErrors";
@@ -19,6 +19,7 @@ import { isInFolder } from "./components/library/filters";
 import { appendProgressEvent } from "./components/queue/progress";
 import "./styles/v11.css";
 import "./styles/m8.css";
+import "./styles/scheduler.css";
 import { PromptStudioView } from "./components/prompts/PromptStudioView";
 import { TaskQueueView } from "./components/queue/TaskQueueView";
 import { GlobalSearchView } from "./components/search/GlobalSearchView";
@@ -43,6 +44,7 @@ export default function App() {
   const [presets, setPresets] = useState<PromptPreset[]>([]);
   const [tools, setTools] = useState<ToolStatus | null>(null);
   const [queue, setQueue] = useState<QueueSnapshot>(emptyQueue);
+  const [scheduler,setScheduler]=useState<SchedulerStatus|null>(null);
   const [events, setEvents] = useState<PipelineProgressEvent[]>([]);
   const [scope, setScope] = useState<LibraryScope>({ kind: "all" });
   const scopeRef = useRef(scope); scopeRef.current = scope;
@@ -95,10 +97,12 @@ export default function App() {
     if (current) { const updated = list.find(video => video.id === current.id); if (updated) setSelectedVideo(updated); else setSelectedVideo(null); }
   }, []);
   const refreshQueue = useCallback(async () => { setQueue(await api.listQueueTasks()); }, []);
+  const refreshScheduler=useCallback(async()=>{setScheduler(await api.getSchedulerStatus());},[]);
   const refreshTools = useCallback(async () => { setTools(await api.getToolStatus()); }, []);
   const refreshProviders = useCallback(async () => { const [list, current] = await Promise.all([api.listProviders(), api.getSettings()]); setProviders(list); applySettings(current); }, [applySettings]);
   const refreshAll = useCallback(async () => {
-    const [cfg, list, projectList, providerList, presetList, toolStatus, snapshot] = await Promise.all([api.getSettings(), api.listVideos(), api.listProjects(), api.listProviders(), api.getPromptPresets(), api.getToolStatus(), api.listQueueTasks()]);
+    const [cfg, list, projectList, providerList, presetList, toolStatus, snapshot, scheduleStatus] = await Promise.all([api.getSettings(), api.listVideos(), api.listProjects(), api.listProviders(), api.getPromptPresets(), api.getToolStatus(), api.listQueueTasks(),api.getSchedulerStatus()]);
+    setScheduler(scheduleStatus);
     applySettings(cfg); setVideos(list); setProjects(projectList); setProviders(providerList); setPresets(presetList); setTools(toolStatus); setQueue(snapshot); setRevision(value => value + 1);
     if (selectedRef.current) setSelectedVideo(list.find(video => video.id === selectedRef.current?.id) ?? null);
   }, [applySettings]);
@@ -106,8 +110,9 @@ export default function App() {
     setLoading(true); setStartupError(null); setDataError(null);
     try {
       const cfg = await api.getSettings(); applySettings(cfg);
-      const outcomes = await Promise.allSettled([api.listVideos(), api.listProjects(), api.listProviders(), api.getPromptPresets(), api.getToolStatus(), api.listQueueTasks()] as const);
-      const [v, p, pr, ps, tool, q] = outcomes;
+      const outcomes = await Promise.allSettled([api.listVideos(), api.listProjects(), api.listProviders(), api.getPromptPresets(), api.getToolStatus(), api.listQueueTasks(),api.getSchedulerStatus()] as const);
+      const [v, p, pr, ps, tool, q,sch] = outcomes;
+      if(sch.status==="fulfilled")setScheduler(sch.value);
       if (v.status === "fulfilled") setVideos(v.value);
       if (p.status === "fulfilled") setProjects(p.value);
       if (pr.status === "fulfilled") setProviders(pr.value);
@@ -203,6 +208,7 @@ export default function App() {
     subscribe(api.onCoversUpdated(updates=>{const covers=new Map(updates.map(update=>[update.videoId,update.coverPath]));setVideos(previous=>previous.map(video=>covers.has(video.id)?{...video,coverPath:covers.get(video.id)!}:video));const current=selectedRef.current;if(current&&covers.has(current.id))setSelectedVideo({...current,coverPath:covers.get(current.id)!});}));
     subscribe(api.onInstallProgress(progress => setInstallProgress(progress)));
     subscribe(api.onUpdateChecked(setUpdateCheck));
+    subscribe(api.onSchedulerUpdated(setScheduler));
     subscribe(api.onFileDrop(paths => { if (paths === null) setDragActive(false); else if (paths.length === 0) setDragActive(true); else { setDragActive(false); void importPathsRef.current(paths); } }));
     return () => { disposed = true; unlisteners.forEach(fn => fn()); if (videoTimer) clearTimeout(videoTimer); if (eventTimer) clearTimeout(eventTimer); };
   }, [notify]);
@@ -261,7 +267,7 @@ export default function App() {
 
   if (!settings || startupError) return <div className="startup-screen"><BrandLogo size={72}/><h1>{t(startupError ? "startup.error" : "startup.title")}</h1><p>{t(startupError ? "startup.errorHint" : "startup.description")}</p>{startupError ? <><div className="startup-error mono">{startupError}</div><button className="btn btn-primary" onClick={() => void initialize()}><RefreshCw size={15}/>{t("common.retry")}</button></> : <Spinner size={26}/>}</div>;
   return <div className="window-shell">
-    <Titlebar hasUpdate={updateCheck?.hasUpdate??false} onUpdater={()=>navigate("settings:updater")} breadcrumb={breadcrumb} running={runningCount} appearance={settings.appearance} onSearch={() => navigate("search")} onQueue={() => navigate("queue")} onGuide={() => setOnboarding(true)} onAppearance={changeAppearance} onNotify={notify}/>
+    <Titlebar scheduler={scheduler} onSchedule={()=>navigate("queue:schedule")} hasUpdate={updateCheck?.hasUpdate??false} onUpdater={()=>navigate("settings:updater")} breadcrumb={breadcrumb} running={runningCount} appearance={settings.appearance} onSearch={() => navigate("search")} onQueue={() => navigate("queue")} onGuide={() => setOnboarding(true)} onAppearance={changeAppearance} onNotify={notify}/>
     <div className="body-shell"><IconRail hasUpdate={updateCheck?.hasUpdate??false} page={page} running={runningCount} onNavigate={navigate}/><div className="workspace-shell">{dataError && <div className="workspace-error"><AlertCircle size={15}/><span>{dataError}</span><button className="text-btn" onClick={() => { void refreshAll().then(() => setDataError(null)).catch(e => setDataError(errorText(e))); }}>{t("common.retry")}</button><button className="icon-btn" aria-label={t("common.close")} onClick={() => setDataError(null)}><X size={14}/></button></div>}
       <ErrorBoundary stage="ui:workspace" resetKey={`${page}:${selectedVideo?.id ?? ""}`} onNavigate={navigate}>
         <Suspense fallback={<div className="page-loading"><Spinner size={26}/><span>{t("common.loading")}</span></div>}>{loading ? <div className="page-loading"><Spinner size={26}/><span>{t("common.loading")}</span></div> : <>
@@ -277,7 +283,7 @@ export default function App() {
           </div></ErrorBoundary>}
           {page === "search" && <ErrorBoundary stage="ui:search" resetKey={`search:${focusToken}`} onNavigate={navigate}><GlobalSearchView focusToken={focusToken} videos={videos} onOpen={openVideoId} onError={handleError}/></ErrorBoundary>}
           {page === "tags" && <ErrorBoundary stage="ui:tags" resetKey="tags" onNavigate={navigate}><TagsExplorerView projects={projects} allVideos={videos} actions={actions} revision={revision} onChanged={refreshVideos} onNotify={notify} onNavigate={navigate}/></ErrorBoundary>}
-          {page === "queue" && <ErrorBoundary stage="ui:queue" resetKey="queue" onNavigate={navigate}><TaskQueueView snapshot={queue} videos={videos} projects={projects} settings={settings} providers={providers} events={events} onRefresh={refreshQueue} onNotify={notify} onNavigate={navigate}/></ErrorBoundary>}
+          {page === "queue" && <ErrorBoundary stage="ui:queue" resetKey="queue" onNavigate={navigate}><TaskQueueView navigationTarget={navigationTarget} scheduler={scheduler} onSchedulerRefresh={refreshScheduler} onSaveSettings={saveSettings} snapshot={queue} videos={videos} projects={projects} settings={settings} providers={providers} events={events} onRefresh={refreshQueue} onNotify={notify} onNavigate={navigate}/></ErrorBoundary>}
           {page === "prompts" && <ErrorBoundary stage="ui:prompts" resetKey="prompts" onNavigate={navigate}><PromptStudioView settings={settings} presets={presets} projects={projects} onSaveSettings={saveSettings} onPresets={next => { setPresets(next); void api.getSettings().then(applySettings).catch(handleError); }} onNotify={notify}/></ErrorBoundary>}
           {page === "settings" && <ErrorBoundary stage="ui:settings" resetKey={`settings:${navigationTarget}`} onNavigate={navigate}><SettingsLayout hasUpdate={updateCheck?.hasUpdate??false} onUpdateChecked={setUpdateCheck} {...{ navigationTarget, onNavigate: navigate }} settings={settings} providers={providers} projects={projects} tools={tools} installProgress={installProgress} installing={installing} onSave={saveSettings} onAppearance={changeAppearance} onRefreshProviders={refreshProviders} onRefreshTools={refreshTools} onDataChanged={refreshAll} onInstall={install} onNotify={notify}/></ErrorBoundary>}
         </>}</Suspense>

@@ -838,6 +838,8 @@ impl AppStore {
                 error_id: None,
                 created_at: ts.clone(),
                 updated_at: ts,
+                trigger_source: manual_trigger_source(),
+                ..Default::default()
             };
             write_queue_task(&tx, &t, true)?;
             tasks.push(t.clone());
@@ -1136,6 +1138,44 @@ fn open_connection(path: &Path) -> Result<Connection> {
     for column in ["last_status_note", "error_category", "error_id"] {
         add_column(&tx, "task_queue", column, "TEXT")?;
     }
+    for (column, ddl) in [
+        ("trigger_source", "TEXT NOT NULL DEFAULT 'manual'"),
+        ("routing_override_json", "TEXT"),
+        ("override_vlm_workers", "INTEGER"),
+        ("tokens_used", "INTEGER NOT NULL DEFAULT 0"),
+        ("estimated_cost_rmb", "REAL NOT NULL DEFAULT 0.0"),
+        ("completion_recorded", "INTEGER NOT NULL DEFAULT 0"),
+    ] {
+        add_column(&tx, "task_queue", column, ddl)?;
+    }
+    tx.execute_batch(r#"
+        CREATE TABLE IF NOT EXISTS schedule_rules (
+            id TEXT PRIMARY KEY, name TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1,
+            start_time TEXT NOT NULL, end_time TEXT NOT NULL, days_of_week_json TEXT NOT NULL,
+            scope_kind TEXT NOT NULL DEFAULT 'all', scope_value TEXT NOT NULL DEFAULT '',
+            sort_order TEXT NOT NULL DEFAULT 'shortest_first', include_failed INTEGER NOT NULL DEFAULT 1,
+            override_model_enabled INTEGER NOT NULL DEFAULT 0, override_routing_json TEXT NOT NULL DEFAULT '{}',
+            override_vlm_workers INTEGER, max_videos_per_run INTEGER NOT NULL DEFAULT 0,
+            max_tokens_per_run INTEGER NOT NULL DEFAULT 0, max_cost_rmb_per_run REAL NOT NULL DEFAULT 0.0,
+            consecutive_fail_limit INTEGER NOT NULL DEFAULT 3, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+            record_json TEXT NOT NULL
+        );
+        -- Deliberately retain run history when a rule is deleted; tasks must never cascade away.
+        CREATE TABLE IF NOT EXISTS schedule_runs (
+            id TEXT PRIMARY KEY, rule_id TEXT NOT NULL, rule_name TEXT NOT NULL,
+            started_at TEXT NOT NULL, ended_at TEXT, status TEXT NOT NULL,
+            videos_queued INTEGER NOT NULL DEFAULT 0, videos_completed INTEGER NOT NULL DEFAULT 0,
+            videos_failed INTEGER NOT NULL DEFAULT 0, tokens_used INTEGER NOT NULL DEFAULT 0,
+            estimated_cost_rmb REAL NOT NULL DEFAULT 0.0, stop_reason TEXT NOT NULL DEFAULT '',
+            consecutive_fails INTEGER NOT NULL DEFAULT 0, window_key TEXT, window_ends_at TEXT,
+            manual_trigger INTEGER NOT NULL DEFAULT 0, rule_snapshot_json TEXT NOT NULL,
+            record_json TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_schedule_runs_time ON schedule_runs(started_at DESC);
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_schedule_window ON schedule_runs(rule_id,window_key)
+            WHERE manual_trigger=0 AND window_key IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS idx_queue_trigger ON task_queue(trigger_source,status);
+    "#)?;
     add_column(
         &tx,
         "providers",
@@ -1561,7 +1601,7 @@ fn presets_conn(conn: &Connection) -> Result<Vec<PromptPreset>> {
 fn preset_exists(conn: &Connection, id: &str) -> Result<bool> {
     Ok(presets_conn(conn)?.iter().any(|p| p.id == id))
 }
-const QUEUE_COLUMNS: &str = "id,video_id,project_id,task_kind,status,current_stage,progress,position,retry_count,error_message,created_at,updated_at,last_status_note,error_category,error_id";
+const QUEUE_COLUMNS: &str = "id,video_id,project_id,task_kind,status,current_stage,progress,position,retry_count,error_message,created_at,updated_at,last_status_note,error_category,error_id,trigger_source,routing_override_json,override_vlm_workers,tokens_used,estimated_cost_rmb";
 fn queue_task_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<QueueTask> {
     Ok(QueueTask {
         id: r.get(0)?,
@@ -1579,6 +1619,11 @@ fn queue_task_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<QueueTask> {
         last_status_note: r.get(12)?,
         error_category: r.get(13)?,
         error_id: r.get(14)?,
+        trigger_source: r.get(15)?,
+        routing_override_json: r.get(16)?,
+        override_vlm_workers: r.get(17)?,
+        tokens_used: r.get(18)?,
+        estimated_cost_rmb: r.get(19)?,
     })
 }
 fn queue_task_conn(conn: &Connection, id: &str) -> Result<Option<QueueTask>> {
@@ -1643,9 +1688,11 @@ fn validate_task(t: &QueueTask) -> Result<()> {
 fn write_queue_task(conn: &Connection, t: &QueueTask, insert: bool) -> Result<()> {
     validate_task(t)?;
     if insert {
-        conn.execute("INSERT INTO task_queue(id,video_id,project_id,task_kind,status,current_stage,progress,position,retry_count,error_message,created_at,updated_at,last_status_note,error_category,error_id) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",params![t.id,t.video_id,t.project_id,t.task_kind,t.status,t.current_stage,t.progress,t.position,t.retry_count,t.error_message,t.created_at,t.updated_at,t.last_status_note,t.error_category,t.error_id])?;
+        conn.execute("INSERT INTO task_queue(id,video_id,project_id,task_kind,status,current_stage,progress,position,retry_count,error_message,created_at,updated_at,last_status_note,error_category,error_id,trigger_source,routing_override_json,override_vlm_workers,tokens_used,estimated_cost_rmb) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)",params![t.id,t.video_id,t.project_id,t.task_kind,t.status,t.current_stage,t.progress,t.position,t.retry_count,t.error_message,t.created_at,t.updated_at,t.last_status_note,t.error_category,t.error_id,t.trigger_source,t.routing_override_json,t.override_vlm_workers,t.tokens_used,t.estimated_cost_rmb])?;
     } else {
-        let n = conn.execute("UPDATE task_queue SET status=?1,current_stage=?2,progress=?3,position=?4,retry_count=?5,error_message=?6,updated_at=?7,last_status_note=?10,error_category=?11,error_id=?12 WHERE id=?8 AND video_id=?9",params![t.status,t.current_stage,t.progress,t.position,t.retry_count,t.error_message,t.updated_at,t.id,t.video_id,t.last_status_note,t.error_category,t.error_id])?;
+        // Receipt columns are only incremented by record_task_usage, never overwritten by a
+        // worker's older QueueTask snapshot during progress, pause or completion.
+        let n = conn.execute("UPDATE task_queue SET status=?1,current_stage=?2,progress=?3,position=?4,retry_count=?5,error_message=?6,updated_at=?7,last_status_note=?10,error_category=?11,error_id=?12,trigger_source=?13,routing_override_json=?14,override_vlm_workers=?15 WHERE id=?8 AND video_id=?9",params![t.status,t.current_stage,t.progress,t.position,t.retry_count,t.error_message,t.updated_at,t.id,t.video_id,t.last_status_note,t.error_category,t.error_id,t.trigger_source,t.routing_override_json,t.override_vlm_workers])?;
         ensure!(n == 1, "队列任务不存在或视频不匹配");
     }
     Ok(())
@@ -1656,6 +1703,323 @@ fn recover_queue_conn(conn: &Connection) -> Result<usize> {
         [now()],
     )?)
 }
+impl AppStore {
+    pub fn list_schedule_rules(&self) -> Result<Vec<ScheduleRule>> {
+        self.with_connection(|conn| {
+            read_schedule_json(
+                conn,
+                "SELECT record_json FROM schedule_rules ORDER BY created_at,id",
+            )
+        })
+    }
+    pub fn get_schedule_rule(&self, id: &str) -> Result<Option<ScheduleRule>> {
+        self.with_connection(|conn| {
+            let raw: Option<String> = conn
+                .query_row(
+                    "SELECT record_json FROM schedule_rules WHERE id=?1",
+                    [id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            raw.map(|raw| serde_json::from_str(&raw).map_err(Into::into))
+                .transpose()
+        })
+    }
+    pub fn save_schedule_rule(&self, rule: &ScheduleRule) -> Result<()> {
+        self.with_connection(|conn| {
+            conn.execute("INSERT INTO schedule_rules(id,name,enabled,start_time,end_time,days_of_week_json,scope_kind,scope_value,sort_order,include_failed,override_model_enabled,override_routing_json,override_vlm_workers,max_videos_per_run,max_tokens_per_run,max_cost_rmb_per_run,consecutive_fail_limit,created_at,updated_at,record_json) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20) ON CONFLICT(id) DO UPDATE SET name=excluded.name,enabled=excluded.enabled,start_time=excluded.start_time,end_time=excluded.end_time,days_of_week_json=excluded.days_of_week_json,scope_kind=excluded.scope_kind,scope_value=excluded.scope_value,sort_order=excluded.sort_order,include_failed=excluded.include_failed,override_model_enabled=excluded.override_model_enabled,override_routing_json=excluded.override_routing_json,override_vlm_workers=excluded.override_vlm_workers,max_videos_per_run=excluded.max_videos_per_run,max_tokens_per_run=excluded.max_tokens_per_run,max_cost_rmb_per_run=excluded.max_cost_rmb_per_run,consecutive_fail_limit=excluded.consecutive_fail_limit,updated_at=excluded.updated_at,record_json=excluded.record_json",
+                params![rule.id,rule.name,rule.enabled,rule.start_time,rule.end_time,serde_json::to_string(&rule.days_of_week)?,rule.scope_kind,rule.scope_value,rule.sort_order,rule.include_failed,rule.override_model_enabled,serde_json::to_string(&rule.override_routing)?,rule.override_vlm_workers,rule.max_videos_per_run,rule.max_tokens_per_run,rule.max_cost_rmb_per_run,rule.consecutive_fail_limit,rule.created_at,rule.updated_at,serde_json::to_string(rule)?])?;
+            Ok(())
+        })
+    }
+    pub fn delete_schedule_rule(&self, id: &str) -> Result<()> {
+        self.with_connection(|conn| {
+            ensure!(
+                conn.execute("DELETE FROM schedule_rules WHERE id=?1", [id])? == 1,
+                "定时规则不存在"
+            );
+            Ok(())
+        })
+    }
+    pub fn list_schedule_runs(&self, limit: usize) -> Result<Vec<ScheduleRun>> {
+        self.with_connection(|conn| read_schedule_json(conn, &format!("SELECT record_json FROM schedule_runs ORDER BY started_at DESC,rowid DESC LIMIT {}", limit.min(2000))))
+    }
+    pub fn get_schedule_run(&self, id: &str) -> Result<Option<ScheduleRun>> {
+        self.with_connection(|conn| schedule_run_conn(conn, id))
+    }
+    pub(crate) fn active_schedule_runs(&self) -> Result<Vec<(ScheduleRun, ScheduleRule)>> {
+        self.with_connection(|conn| {
+            let mut stmt = conn.prepare("SELECT record_json,rule_snapshot_json FROM schedule_runs WHERE ended_at IS NULL ORDER BY started_at,rowid")?;
+            let rows = stmt.query_map([], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            rows.into_iter().map(|(run,rule)| Ok((serde_json::from_str(&run)?,serde_json::from_str(&rule)?))).collect()
+        })
+    }
+    pub(crate) fn schedule_window_used(&self, rule_id: &str, key: &str) -> Result<bool> {
+        self.with_connection(|conn| Ok(conn.query_row("SELECT EXISTS(SELECT 1 FROM schedule_runs WHERE rule_id=?1 AND window_key=?2 AND manual_trigger=0)", params![rule_id,key], |r| r.get(0))?))
+    }
+    /// Called with QueueManager's transition lock held: candidate selection, dedup, run and
+    /// task inserts commit together, so neither manual dispatch nor an install can interleave.
+    pub(crate) fn enqueue_schedule_run(
+        &self,
+        rule: &ScheduleRule,
+        window_key: Option<&str>,
+        window_ends_at: Option<&str>,
+        manual: bool,
+        excluded: &std::collections::HashSet<String>,
+    ) -> Result<Option<ScheduleRun>> {
+        self.with_connection(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            let active: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM schedule_runs WHERE ended_at IS NULL)", [], |r| r.get(0))?;
+            ensure!(!active, "已有定时运行正在执行或收尾，请稍后再试");
+            if !manual && tx.query_row("SELECT EXISTS(SELECT 1 FROM schedule_runs WHERE rule_id=?1 AND window_key=?2 AND manual_trigger=0)", params![rule.id,window_key], |r| r.get::<_,bool>(0))? {
+                return Ok(None);
+            }
+            let tasks = queue_tasks_conn(&tx)?;
+            let mut candidates = schedule_candidates_conn(&tx, rule, &tasks)?;
+            candidates.retain(|v| !excluded.contains(&v.id));
+            if rule.max_videos_per_run > 0 {
+                candidates.truncate(usize::try_from(rule.max_videos_per_run).unwrap_or(usize::MAX));
+            }
+            if candidates.is_empty() { return Ok(None); }
+            let run = ScheduleRun {
+                id: Uuid::new_v4().to_string(), rule_id: rule.id.clone(), rule_name: rule.name.clone(),
+                started_at: now(), ended_at: None, status: "running".into(), videos_queued: candidates.len() as u64,
+                videos_completed: 0, videos_failed: 0, tokens_used: 0, estimated_cost_rmb: 0.0,
+                stop_reason: String::new(), consecutive_fails: 0, window_key: window_key.map(str::to_owned),
+                window_ends_at: window_ends_at.map(str::to_owned), manual_trigger: manual,
+            };
+            write_schedule_run(&tx, &run, Some(rule))?;
+            let mut position = tasks.iter().map(|t| t.position).max().unwrap_or(-1);
+            for video in candidates {
+                position = position.checked_add(1).context("队列位置超出范围")?;
+                let task = QueueTask {
+                    id: Uuid::new_v4().to_string(),video_id: video.id,project_id: video.project_id,
+                    task_kind: "full".into(),status: "queued".into(),current_stage: "idle".into(),position,
+                    trigger_source: format!("schedule:{}:{}", rule.id, run.id),
+                    routing_override_json: if rule.override_model_enabled {Some(serde_json::to_string(&rule.override_routing)?)} else {None},
+                    override_vlm_workers: rule.override_vlm_workers, created_at: now(),updated_at: now(),
+                    ..Default::default()
+                };
+                write_queue_task(&tx, &task, true)?;
+            }
+            tx.commit()?;
+            Ok(Some(run))
+        })
+    }
+    pub(crate) fn record_task_usage(&self, task_id: &str, tokens: u64, cost: f64) -> Result<()> {
+        ensure!(
+            tokens <= i64::MAX as u64 && cost.is_finite() && cost >= 0.0,
+            "模型计费回执无效"
+        );
+        self.with_connection(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            let task = queue_task_conn(&tx, task_id)?.context("模型计费任务不存在")?;
+            let total = task
+                .tokens_used
+                .checked_add(tokens)
+                .filter(|n| *n <= i64::MAX as u64)
+                .context("Token 回执超出范围")?;
+            let total_cost = task.estimated_cost_rmb + cost;
+            ensure!(total_cost.is_finite(), "费用回执超出范围");
+            tx.execute(
+                "UPDATE task_queue SET tokens_used=?2,estimated_cost_rmb=?3 WHERE id=?1",
+                params![task_id, total, total_cost],
+            )?;
+            if let Some(run_id) = crate::scheduler::task_run_id(&task) {
+                if let Some(mut run) = schedule_run_conn(&tx, run_id)? {
+                    run.tokens_used = run
+                        .tokens_used
+                        .checked_add(tokens)
+                        .filter(|n| *n <= i64::MAX as u64)
+                        .context("定时 Token 回执超出范围")?;
+                    run.estimated_cost_rmb += cost;
+                    ensure!(run.estimated_cost_rmb.is_finite(), "定时费用回执超出范围");
+                    write_schedule_run(&tx, &run, None)?;
+                }
+            }
+            tx.commit()?;
+            Ok(())
+        })
+    }
+    /// Completion receipts are committed in actual worker-exit order, independent of queue
+    /// positions (and once only). Pauses/cancellations are neither success nor failure.
+    #[cfg(test)]
+    pub(crate) fn record_schedule_completion(&self, task_id: &str) -> Result<()> {
+        self.with_connection(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            record_schedule_completion_conn(&tx, task_id)?;
+            tx.commit()?;
+            Ok(())
+        })
+    }
+    pub(crate) fn finish_queue_task(&self, task: &QueueTask) -> Result<()> {
+        self.with_connection(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            let mut task = task.clone();
+            task.updated_at = now();
+            write_queue_task(&tx, &task, false)?;
+            record_schedule_completion_conn(&tx, &task.id)?;
+            tx.commit()?;
+            Ok(())
+        })
+    }
+    pub(crate) fn wind_down_schedule_run(
+        &self,
+        run_id: &str,
+        status: &str,
+        reason: &str,
+    ) -> Result<ScheduleRun> {
+        self.with_connection(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            let mut run = schedule_run_conn(&tx, run_id)?.context("定时运行不存在")?;
+            if run.ended_at.is_none() && (run.status == "running" || status == "stopped_manual") {
+                run.status = status.into(); run.stop_reason = reason.into();
+                write_schedule_run(&tx, &run, None)?;
+            }
+            tx.execute("UPDATE task_queue SET status='paused',last_status_note=?2,updated_at=?3 WHERE trigger_source=?1 AND status='queued'", params![format!("schedule:{}:{}",run.rule_id,run.id),reason,now()])?;
+            tx.commit()?;
+            Ok(run)
+        })
+    }
+    pub(crate) fn end_schedule_run_if_idle(&self, run_id: &str, live: bool) -> Result<()> {
+        self.with_connection(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            let mut run = schedule_run_conn(&tx, run_id)?.context("定时运行不存在")?;
+            let pending: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM task_queue WHERE trigger_source=?1 AND status IN ('queued','running'))", [format!("schedule:{}:{}",run.rule_id,run.id)], |r| r.get(0))?;
+            if run.ended_at.is_none() && !live && !pending {
+                run.ended_at = Some(now());
+                if run.status == "running" {
+                    if run.videos_completed + run.videos_failed >= run.videos_queued {
+                        run.status = "completed".into();
+                        run.stop_reason = "全部候选任务已处理".into();
+                    } else {
+                        run.status = "stopped_manual".into();
+                        run.stop_reason = "队列任务已被手动暂停、取消或移除，已保留可续跑断点".into();
+                    }
+                }
+                write_schedule_run(&tx, &run, None)?;
+            }
+            tx.commit()?;
+            Ok(())
+        })
+    }
+}
+
+fn record_schedule_completion_conn(conn: &Connection, task_id: &str) -> Result<()> {
+    if let Some(task) = queue_task_conn(conn, task_id)? {
+        if let Some(run_id) = crate::scheduler::task_run_id(&task) {
+            if matches!(task.status.as_str(),"completed" | "failed") && conn.execute("UPDATE task_queue SET completion_recorded=1 WHERE id=?1 AND completion_recorded=0",[task_id])? == 1 {
+                if let Some(mut run) = schedule_run_conn(conn,run_id)? {
+                    if task.status == "completed" {run.videos_completed += 1;run.consecutive_fails = 0;}
+                    else {run.videos_failed += 1;run.consecutive_fails = run.consecutive_fails.saturating_add(1);}
+                    write_schedule_run(conn,&run,None)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn read_schedule_json<T: serde::de::DeserializeOwned>(
+    conn: &Connection,
+    sql: &str,
+) -> Result<Vec<T>> {
+    let mut stmt = conn.prepare(sql)?;
+    let rows = stmt
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    rows.into_iter()
+        .map(|raw| serde_json::from_str(&raw).map_err(Into::into))
+        .collect()
+}
+fn schedule_run_conn(conn: &Connection, id: &str) -> Result<Option<ScheduleRun>> {
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT record_json FROM schedule_runs WHERE id=?1",
+            [id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    raw.map(|raw| serde_json::from_str(&raw).map_err(Into::into))
+        .transpose()
+}
+fn write_schedule_run(
+    conn: &Connection,
+    r: &ScheduleRun,
+    rule: Option<&ScheduleRule>,
+) -> Result<()> {
+    if let Some(rule) = rule {
+        conn.execute("INSERT INTO schedule_runs(id,rule_id,rule_name,started_at,ended_at,status,videos_queued,videos_completed,videos_failed,tokens_used,estimated_cost_rmb,stop_reason,consecutive_fails,window_key,window_ends_at,manual_trigger,rule_snapshot_json,record_json) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)", params![r.id,r.rule_id,r.rule_name,r.started_at,r.ended_at,r.status,r.videos_queued,r.videos_completed,r.videos_failed,r.tokens_used,r.estimated_cost_rmb,r.stop_reason,r.consecutive_fails,r.window_key,r.window_ends_at,r.manual_trigger,serde_json::to_string(rule)?,serde_json::to_string(r)?])?;
+    } else {
+        ensure!(conn.execute("UPDATE schedule_runs SET ended_at=?2,status=?3,videos_completed=?4,videos_failed=?5,tokens_used=?6,estimated_cost_rmb=?7,stop_reason=?8,consecutive_fails=?9,record_json=?10 WHERE id=?1", params![r.id,r.ended_at,r.status,r.videos_completed,r.videos_failed,r.tokens_used,r.estimated_cost_rmb,r.stop_reason,r.consecutive_fails,serde_json::to_string(r)?])? == 1, "定时运行不存在");
+    }
+    Ok(())
+}
+
+fn schedule_candidates_conn(
+    conn: &Connection,
+    rule: &ScheduleRule,
+    tasks: &[QueueTask],
+) -> Result<Vec<VideoRecord>> {
+    let folder = if rule.scope_kind == "folder" {
+        Some(fs::canonicalize(&rule.scope_value).context("定时目录已不存在")?)
+    } else {
+        None
+    };
+    let mut candidates: Vec<_> = all_videos(conn)?
+        .into_iter()
+        .filter(|v| {
+            let eligible = v.status == "idle"
+                || (rule.include_failed
+                    && matches!(
+                        v.status.as_str(),
+                        "error" | "failed" | "paused" | "cancelled" | "extracted" | "overview_done"
+                    ));
+            eligible
+                && Path::new(&v.file_path).is_file()
+                && !tasks.iter().any(|t| {
+                    t.video_id == v.id
+                        && matches!(t.status.as_str(), "queued" | "running" | "paused")
+                })
+                && match rule.scope_kind.as_str() {
+                    "project" => v.project_id == rule.scope_value,
+                    "folder" => fs::canonicalize(&v.file_path)
+                        .ok()
+                        .zip(folder.as_ref())
+                        .is_some_and(|(path, root)| path.starts_with(root)),
+                    "all" => true,
+                    _ => false,
+                }
+        })
+        .collect();
+    candidates.sort_by(|a, b| {
+        let order = match rule.sort_order.as_str() {
+            "newest_first" => b.created_at.cmp(&a.created_at),
+            "oldest_first" => a.created_at.cmp(&b.created_at),
+            "failed_first" => (a.status == "idle")
+                .cmp(&(b.status == "idle"))
+                .then_with(|| a.created_at.cmp(&b.created_at)),
+            _ => a
+                .meta
+                .as_ref()
+                .map(|m| m.duration)
+                .filter(|n| n.is_finite())
+                .unwrap_or(f64::MAX)
+                .total_cmp(
+                    &b.meta
+                        .as_ref()
+                        .map(|m| m.duration)
+                        .filter(|n| n.is_finite())
+                        .unwrap_or(f64::MAX),
+                ),
+        };
+        order
+            .then_with(|| a.created_at.cmp(&b.created_at))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    Ok(candidates)
+}
+
 pub fn collect_all_tags(r: &VideoRecord) -> Vec<String> {
     let mut tags = r.manual_tags.clone();
     if let Some(e) = &r.enriched {

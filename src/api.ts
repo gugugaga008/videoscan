@@ -5,6 +5,7 @@ import { open, save } from "@tauri-apps/plugin-dialog";
 import { openPath } from "@tauri-apps/plugin-opener";
 import { translate as t } from "./i18n";
 import type {
+  ScheduleRule,ScheduleRuleInput,ScheduleRun,SchedulerStatus,
   ErrorAnalysisReport, ErrorLogItem, UpdateCheckResult, UpdateDownloadProgress,
   BatchDeleteResult, PlaybackInfo, CoverUpdate, PreviewProxyProgress,
   AppSettings, ChatMessage, CleanupResult, ConnectionTestResult, DetailSegment,
@@ -16,6 +17,13 @@ import type {
 } from "./types";
 
 export const api = {
+  getSchedulerStatus:()=>invoke<SchedulerStatus>("get_scheduler_status"),
+  upsertScheduleRule:(rule:ScheduleRuleInput)=>invoke<ScheduleRule>("upsert_schedule_rule",{rule}),
+  toggleScheduleRule:(ruleId:string,enabled:boolean)=>invoke<ScheduleRule>("toggle_schedule_rule",{ruleId,enabled}),
+  deleteScheduleRule:(ruleId:string)=>invoke<void>("delete_schedule_rule",{ruleId}),
+  triggerScheduleRuleNow:(ruleId:string)=>invoke<ScheduleRun>("trigger_schedule_rule_now",{ruleId}),
+  stopActiveScheduleRun:(runId:string)=>invoke<ScheduleRun>("stop_active_schedule_run",{runId}),
+  onSchedulerUpdated:(callback:(status:SchedulerStatus)=>void):Promise<UnlistenFn>=>listen<SchedulerStatus>("scheduler-updated",event=>callback(event.payload)),
   getErrorAnalysis:(days=7,limit=50)=>invoke<ErrorAnalysisReport>("get_error_analysis",{days,limit}),
   getError:(errorId:string)=>invoke<ErrorLogItem|null>("get_error",{errorId}),
   clearErrorLogs:()=>invoke<number>("clear_error_logs"),
