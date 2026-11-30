@@ -547,7 +547,7 @@ pub struct HighlightItem {
     pub reason: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DetailSegment {
     pub id: String,
@@ -832,6 +832,10 @@ pub struct ConcurrencySettings {
     pub max_vlm_workers: usize,
     pub max_retries: u32,
     pub retry_base_delay_ms: u64,
+    /// Minimum gap between two requests to the same provider (ms); 0 disables.
+    pub request_cooldown_ms: u64,
+    /// Extra 0..=N ms random jitter spread on top of the cooldown.
+    pub request_jitter_ms: u64,
     pub auto_run_detail_pass: bool,
 }
 impl Default for ConcurrencySettings {
@@ -841,6 +845,8 @@ impl Default for ConcurrencySettings {
             max_vlm_workers: 3,
             max_retries: 3,
             retry_base_delay_ms: 1000,
+            request_cooldown_ms: 500,
+            request_jitter_ms: 500,
             auto_run_detail_pass: true,
         }
     }
@@ -1190,6 +1196,9 @@ pub struct ChatMessage {
     pub video_id: String,
     pub role: String,
     pub content: String,
+    /// Persisted chain-of-thought for reasoning models (empty when unavailable).
+    #[serde(default)]
+    pub reasoning_content: String,
     #[serde(default)]
     pub citations: Vec<ChatCitation>,
     pub created_at: String,

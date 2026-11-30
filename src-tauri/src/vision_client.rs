@@ -118,6 +118,8 @@ async fn response_text(response: reqwest::Response) -> Result<String, reqwest::E
 #[derive(Debug, Clone)]
 pub struct VisionCallResult {
     pub content: String,
+    /// Chain-of-thought text when the model exposes it (empty otherwise).
+    pub reasoning_content: String,
     pub usage: TokenUsage,
     pub elapsed_ms: u64,
     pub model_used: String,
@@ -130,6 +132,12 @@ pub struct VisionRequestOptions {
     /// Additional attempts after the initial request, clamped to the settings contract (0..=5).
     pub max_retries: u32,
     pub retry_base_delay_ms: u64,
+    /// Provider pacing key (provider id / normalized base URL); empty disables pacing.
+    pub provider_key: String,
+    /// Per-provider request cooldown in ms (0 disables).
+    pub request_cooldown_ms: u64,
+    /// Extra 0..=N ms random jitter on top of the cooldown.
+    pub request_jitter_ms: u64,
     pub price_per_million_rmb: f64,
 }
 
@@ -139,9 +147,172 @@ impl Default for VisionRequestOptions {
             headers: BTreeMap::new(),
             max_retries: 3,
             retry_base_delay_ms: 1000,
+            provider_key: String::new(),
+            request_cooldown_ms: 0,
+            request_jitter_ms: 0,
             price_per_million_rmb: 0.0,
         }
     }
+}
+
+/// Adaptive image-degrade ladder (spec §2.2A): L0 original → L1 light → L2 strong
+/// → L3 batch/thin fallback. Applied pre-flight on payload size and at runtime on
+/// provider rejections (413/too large/context limit) or timeouts with images.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum DegradeLevel {
+    L0,
+    L1,
+    L2,
+    L3,
+}
+impl DegradeLevel {
+    fn step(self) -> Option<Self> {
+        match self {
+            Self::L0 => Some(Self::L1),
+            Self::L1 => Some(Self::L2),
+            Self::L2 => Some(Self::L3),
+            Self::L3 => None,
+        }
+    }
+    fn width(self) -> u32 {
+        match self {
+            Self::L0 => 0,
+            Self::L1 => 1600,
+            Self::L2 => 1200,
+            Self::L3 => 1024,
+        }
+    }
+    fn quality(self) -> u8 {
+        match self {
+            Self::L0 => 90,
+            Self::L1 => 76,
+            Self::L2 => 62,
+            Self::L3 => 58,
+        }
+    }
+    fn detail(self, configured: &str) -> &'static str {
+        match self {
+            Self::L0 => match configured {
+                "low" => "low",
+                "auto" => "auto",
+                _ => "high",
+            },
+            Self::L1 => "auto",
+            _ => "low",
+        }
+    }
+    fn label(self) -> String {
+        match self {
+            Self::L0 => "L0（原图）".into(),
+            Self::L1 => "L1（1600px / Q76）".into(),
+            Self::L2 => "L2（1200px / Q62）".into(),
+            Self::L3 => "L3（1024px / Q58 + 抽稀分批）".into(),
+        }
+    }
+}
+
+/// Hard pre-flight payload guards: total base64 of all images / largest single image.
+const MAX_TOTAL_IMAGE_BASE64: usize = 10 * 1024 * 1024;
+const MAX_SINGLE_IMAGE_BASE64: usize = 3_500_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FailureClass {
+    PayloadTooLarge,
+    ContextLimit,
+    Timeout,
+    RateLimit,
+    Gateway,
+    Auth,
+    ContentFilter,
+    BadResponse,
+    Other,
+}
+
+/// Structured triage of a failed model call following the §2.2B recovery matrix.
+fn classify_failure(error: &anyhow::Error) -> FailureClass {
+    let text = format!("{error:#}").to_ascii_lowercase();
+    if text.contains("模型返回空文本")
+        || text.contains("缺少 choices")
+        || text.contains("解析模型返回 json 失败")
+        || text.contains("message.content 不是有效文本")
+    {
+        return FailureClass::BadResponse;
+    }
+    if text.contains("content_filter") || text.contains("safety") {
+        return FailureClass::ContentFilter;
+    }
+    if text.contains("api key")
+        || text.contains("invalid_api_key")
+        || text.contains("insufficient_quota")
+        || text.contains("欠费")
+        || text.contains("余额")
+        || text.contains("model_not_found")
+        || text.contains("模型名称或接口路径不存在")
+        || text.contains("无权限访问此模型")
+    {
+        return FailureClass::Auth;
+    }
+    if text.contains("payload_too_large")
+        || text.contains("vlm_payload_too_large")
+        || text.contains("context_length_exceeded")
+        || text.contains("maximum context length")
+        || text.contains("too many tokens")
+        || text.contains("input is too long")
+    {
+        return FailureClass::ContextLimit;
+    }
+    if text.contains("too large")
+        || text.contains("entity too large")
+        || text.contains("image_size")
+        || text.contains("file size")
+        || text.contains("resolution")
+        || text.contains("exceeds")
+        || text.contains("body limit")
+        || text.contains("max_images")
+        || text.contains("too many images")
+        || text.contains("pixel")
+    {
+        return FailureClass::PayloadTooLarge;
+    }
+    if text.contains("rate_limit")
+        || text.contains("too many requests")
+        || text.contains("限流")
+        || text.contains("触发限流")
+    {
+        return FailureClass::RateLimit;
+    }
+    if text.contains("超时") || text.contains("timed out") {
+        return FailureClass::Timeout;
+    }
+    if text.contains("connection reset")
+        || text.contains("broken pipe")
+        || text.contains("unexpected eof")
+        || text.contains("incomplete message")
+        || text.contains("connection closed")
+        || text.contains("流式响应在完成前中断")
+        || text.contains("网关")
+    {
+        return FailureClass::Gateway;
+    }
+    FailureClass::Other
+}
+
+fn truncate_for_log(text: &str) -> String {
+    text.chars().take(120).collect::<String>()
+}
+
+fn report_degrade(attempt: u32, level: DegradeLevel, cause: &str) {
+    runtime::report_retry(runtime::RetryNotice {
+        retry_attempt: attempt,
+        max_retries: 3,
+        delay_ms: 0,
+        http_status: None,
+        reason: cause.to_owned(),
+        custom_message: Some(format!(
+            "⚡ {cause}，自动降级至 {} 重试 (第 {attempt}/3 次)…",
+            level.label()
+        )),
+    });
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -318,6 +489,22 @@ fn encode_image_data_url(path: &Path, max_width: u32, jpeg_quality: u8) -> Resul
 
 /// Each attempt owns the HTTP permit through response-body reading. Cancellation drops
 /// both send() and the body future. Backoff holds neither of the queue's channel locks.
+/// Reasoning text from non-streaming replies: choices[0].message.reasoning_content
+/// (DeepSeek style) or .reasoning (Anthropic/Gemini style).
+fn message_reasoning(parsed: &Value) -> String {
+    for pointer in [
+        "/choices/0/message/reasoning_content",
+        "/choices/0/message/reasoning",
+    ] {
+        if let Some(text) = parsed.pointer(pointer).and_then(Value::as_str) {
+            if !text.trim().is_empty() {
+                return text.to_owned();
+            }
+        }
+    }
+    String::new()
+}
+
 fn response_usage(parsed: &Value) -> TokenUsage {
     let prompt_tokens = parsed
         .pointer("/usage/prompt_tokens")
@@ -337,11 +524,23 @@ fn response_usage(parsed: &Value) -> TokenUsage {
     }
 }
 
-fn redact_request_text(text: &str, api_key: &str, options: &VisionRequestOptions) -> String {
+fn redact_request_text(
+    text: &str,
+    api_key: &str,
+    options: &VisionRequestOptions,
+    provider_name: &str,
+) -> String {
     let values = std::iter::once(api_key.to_owned())
         .chain(options.headers.values().cloned())
         .collect::<Vec<_>>();
-    crate::diagnostics::sanitize_with_values(text, &values)
+    let mut redactor = crate::diagnostics::SecretRedactor::default();
+    // A provider display name that coincides with a short credential must stay
+    // readable in error text; only its credential *fields* are masked.
+    redactor.protect_display_name(provider_name);
+    for value in &values {
+        redactor.add(value);
+    }
+    redactor.text(text, 0)
 }
 async fn request_json(
     client: &reqwest::Client,
@@ -349,14 +548,20 @@ async fn request_json(
     api_key: &str,
     body: Option<&Value>,
     options: &VisionRequestOptions,
+    provider_name: &str,
 ) -> Result<Value> {
-    request_json_inner(client, url, api_key, body, options)
+    request_json_inner(client, url, api_key, body, options, provider_name)
         .await
         .map_err(|cause| {
             if runtime::is_graceful_pause(&cause) {
                 cause
             } else {
-                anyhow!(redact_request_text(&format!("{cause:#}"), api_key, options))
+                anyhow!(redact_request_text(
+                    &format!("{cause:#}"),
+                    api_key,
+                    options,
+                    provider_name
+                ))
             }
         })
 }
@@ -366,6 +571,7 @@ async fn request_json_inner(
     api_key: &str,
     body: Option<&Value>,
     options: &VisionRequestOptions,
+    provider_name: &str,
 ) -> Result<Value> {
     validate_credentials(url, api_key, &options.headers)?;
     let headers = request_headers(api_key, &options.headers)?;
@@ -375,6 +581,17 @@ async fn request_json_inner(
         runtime::check_phase()?;
         let mut retry_after = None;
         let mut http_status = None;
+        // Pacing happens BEFORE the VLM permit is acquired so a cooldown wait never
+        // occupies a concurrency slot and stays cancellable end to end.
+        runtime::provider_pacer()
+            .wait_turn(
+                &options.provider_key,
+                options.request_cooldown_ms,
+                options.request_jitter_ms,
+                &token,
+                &runtime::graceful_token(),
+            )
+            .await?;
         // Account the response and close any reached budget barrier before releasing
         // this slot to another scheduled request.
         let permit = runtime::acquire_vlm().await?;
@@ -403,7 +620,7 @@ async fn request_json_inner(
                 let parsed: Value = serde_json::from_str(&text).with_context(|| {
                     format!(
                         "解析模型返回 JSON 失败: {}",
-                        redact_request_text(&text, api_key, options)
+                        redact_request_text(&text, api_key, options, provider_name)
                             .chars()
                             .take(300)
                             .collect::<String>()
@@ -434,18 +651,28 @@ async fn request_json_inner(
                     }
                 }
                 http_status = Some(status.as_u16());
+                if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                    // 429 pushes this provider's shared slot back so sibling workers
+                    // stop hitting the same wall in the same second.
+                    let penalty = retry_after
+                        .map(|seconds| seconds.saturating_mul(1000))
+                        .unwrap_or_else(|| 3_000 + u64::from(attempt.saturating_mul(2_000)));
+                    runtime::provider_pacer()
+                        .penalize(&options.provider_key, penalty);
+                }
                 let reason = match status.as_u16() {
                     401 => "API Key 无效或已过期 (HTTP 401)".to_string(),
                     403 => "API Key 无权限访问此模型 (HTTP 403)".to_string(),
                     404 => {
                         "模型名称或接口路径不存在 (HTTP 404)，请检查模型 ID 与 Base URL".to_string()
                     }
+                    413 => "请求体过大 (HTTP 413 Payload Too Large)".to_string(),
                     429 => "模型接口触发限流 (HTTP 429 Too Many Requests)".to_string(),
                     _ => format!("模型接口返回 HTTP {}", status.as_u16()),
                 };
                 let error = anyhow!(
                     "{reason}：{}",
-                    redact_request_text(&text, api_key, options)
+                    redact_request_text(&text, api_key, options, provider_name)
                         .chars()
                         .take(600)
                         .collect::<String>()
@@ -456,15 +683,23 @@ async fn request_json_inner(
                 error
             }
             Err(error) => {
-                // A timeout can occur while receiving headers or the body. Authentication,
-                // invalid headers and normal connection errors do not get replayed.
+                // Timeouts and multi-hop gateway blips (connection reset / EOF / dropped
+                // proxy) are retried; a stream that already delivered paid content is
+                // never replayed to avoid double billing.
                 let partial = STREAM_CALLBACK
                     .try_with(|cb| cb.delivered.load(Ordering::SeqCst))
                     .unwrap_or(false);
-                if !error.is_timeout() || partial {
+                let retryable = error.is_timeout()
+                    || error.is_connect()
+                    || is_gateway_disconnect(&error);
+                if !retryable || partial {
                     return Err(error).context("请求模型接口失败");
                 }
-                anyhow::Error::new(error).context("请求模型接口超时")
+                if error.is_timeout() {
+                    anyhow::Error::new(error).context("请求模型接口超时")
+                } else {
+                    anyhow::Error::new(error).context("网关或多跳代理连接瞬断")
+                }
             }
         };
         drop(permit);
@@ -486,7 +721,8 @@ async fn request_json_inner(
             max_retries: retries,
             delay_ms: delay,
             http_status,
-            reason: redact_request_text(&format!("{error:#}"), api_key, options),
+            reason: redact_request_text(&format!("{error:#}"), api_key, options, provider_name),
+            custom_message: None,
         });
         tokio::select! {
             biased;
@@ -496,6 +732,29 @@ async fn request_json_inner(
         }
     }
     unreachable!("bounded retry loop returns on final attempt")
+}
+
+/// Multi-hop proxy/gateway transport failures that deserve an automatic retry.
+/// reqwest's top-level Display only says "error sending request"; the real cause
+/// (hyper's "connection reset"/"connection closed before message completed") lives
+/// in the source chain, so walk it instead of matching the wrapper text only.
+fn is_gateway_disconnect(error: &reqwest::Error) -> bool {
+    const NEEDLES: [&str; 5] = [
+        "connection reset",
+        "broken pipe",
+        "unexpected eof",
+        "incomplete message",
+        "connection closed",
+    ];
+    let mut source: Option<&dyn std::error::Error> = Some(error);
+    while let Some(err) = source {
+        let text = err.to_string().to_ascii_lowercase();
+        if NEEDLES.iter().any(|needle| text.contains(needle)) {
+            return true;
+        }
+        source = err.source();
+    }
+    false
 }
 
 pub async fn call_vision_model(
@@ -536,17 +795,218 @@ pub async fn call_vision_model_with_options(
     request_headers(&endpoint.api_key, &options.headers)?;
     let client = client_for(&endpoint.base_url, endpoint.timeout_sec)?;
     let t0 = Instant::now();
-    let image_paths = image_paths.to_vec();
     let token = runtime::token();
+    let has_images = !image_paths.is_empty();
+
+    let mut level = DegradeLevel::L0;
+    let mut degrade_attempt = 0u32;
+    let mut empty_retried = false;
+    loop {
+        let (data_urls, total_bytes, largest) =
+            prepare_images(&token, level, image_paths, resize_max_width, jpeg_quality).await?;
+        // Pre-flight payload guard: shrink before the gateway can reject us.
+        let oversize_reason = if total_bytes > MAX_TOTAL_IMAGE_BASE64 {
+            Some(format!(
+                "单次请求图片体积 {:.1} MB 较大",
+                total_bytes as f64 / 1_048_576.0
+            ))
+        } else if largest > MAX_SINGLE_IMAGE_BASE64 && level == DegradeLevel::L0 {
+            Some(format!("单张图片体积 {:.1} MB 较大", largest as f64 / 1_048_576.0))
+        } else {
+            None
+        };
+        if let Some(reason) = oversize_reason {
+            if let Some(next) = level.step() {
+                degrade_attempt += 1;
+                level = next;
+                report_degrade(degrade_attempt, level, &reason);
+                continue;
+            }
+        }
+        let detail_mode = level.detail(&endpoint.image_detail);
+        let mut content_parts = vec![json!({ "type": "text", "text": user_prompt })];
+        for data_url in &data_urls {
+            content_parts.push(
+                json!({ "type": "image_url", "image_url": { "url": data_url, "detail": detail_mode } }),
+            );
+        }
+        let mut messages = Vec::new();
+        if !system_prompt.trim().is_empty() {
+            messages.push(json!({ "role": "system", "content": system_prompt }));
+        }
+        // Text-only merge and connectivity probes also work with providers rejecting array content.
+        let user_content = if content_parts.len() == 1 {
+            Value::String(user_prompt.into())
+        } else {
+            Value::Array(content_parts)
+        };
+        messages.push(json!({ "role": "user", "content": user_content }));
+        let mut body = json!({ "model": endpoint.model.trim(), "messages": messages,
+            "temperature": endpoint.temperature, "max_tokens": endpoint.max_tokens });
+        if STREAM_CALLBACK.try_with(|_| ()).is_ok() {
+            body["stream"] = json!(true);
+            body["stream_options"] = json!({"include_usage":true});
+        }
+        let parsed = request_json(
+            &client,
+            &chat_completions_url(&endpoint.base_url),
+            &endpoint.api_key,
+            Some(&body),
+            options,
+            &endpoint.provider_name,
+        )
+        .await;
+        let parsed = match parsed {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                let failure = classify_failure(&error);
+                let cause = format!("{error:#}")
+                    .chars()
+                    .take(160)
+                    .collect::<String>();
+                match failure {
+                    FailureClass::PayloadTooLarge | FailureClass::ContextLimit => {
+                        if let Some(next) = level.step() {
+                            degrade_attempt += 1;
+                            level = next;
+                            let summary = if failure == FailureClass::ContextLimit {
+                                "模型上下文长度超限"
+                            } else {
+                                "请求图片体积/像素超限"
+                            };
+                            report_degrade(
+                                degrade_attempt,
+                                level,
+                                &format!("{summary}（{}）", truncate_for_log(&cause)),
+                            );
+                            continue;
+                        }
+                        return Err(error);
+                    }
+                    FailureClass::Timeout if has_images => {
+                        if let Some(next) = level.step() {
+                            degrade_attempt += 1;
+                            level = next;
+                            report_degrade(
+                                degrade_attempt,
+                                level,
+                                &format!("网关请求超时（{}）", truncate_for_log(&cause)),
+                            );
+                            continue;
+                        }
+                        return Err(error);
+                    }
+                    _ => return Err(error),
+                }
+            }
+        };
+        let content = parsed
+            .pointer("/choices/0/message/content")
+            .ok_or_else(|| anyhow!("模型返回中缺少 choices[0].message.content"));
+        let content = match content {
+            Ok(content) => content,
+            Err(error) => {
+                if !empty_retried {
+                    empty_retried = true;
+                    runtime::report_retry(runtime::RetryNotice {
+                        retry_attempt: 1,
+                        max_retries: 1,
+                        delay_ms: 0,
+                        http_status: None,
+                        reason: "模型返回空内容".into(),
+                        custom_message: Some("⚡ 模型返回空内容，自动重试 1 次…".into()),
+                    });
+                    continue;
+                }
+                return Err(error);
+            }
+        };
+        let content = if let Some(text) = content.as_str() {
+            text.into()
+        } else if let Some(parts) = content.as_array() {
+            parts
+                .iter()
+                .filter_map(|part| part.get("text").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join("\n")
+        } else {
+            return Err(anyhow!("模型返回的 message.content 不是有效文本"));
+        };
+        if content.trim().is_empty() {
+            if !empty_retried {
+                empty_retried = true;
+                runtime::report_retry(runtime::RetryNotice {
+                    retry_attempt: 1,
+                    max_retries: 1,
+                    delay_ms: 0,
+                    http_status: None,
+                    reason: "模型返回空内容".into(),
+                    custom_message: Some("⚡ 模型返回空内容，自动重试 1 次…".into()),
+                });
+                continue;
+            }
+            return Err(anyhow!("模型返回空文本，未保存为已完成结果"));
+        }
+        let usage = response_usage(&parsed);
+        let reasoning_content = message_reasoning(&parsed);
+        let total_tokens = usage.total_tokens;
+        return Ok(VisionCallResult {
+            content,
+            reasoning_content,
+            usage,
+            elapsed_ms: t0.elapsed().as_millis() as u64,
+            model_used: parsed
+                .get("model")
+                .and_then(Value::as_str)
+                .unwrap_or(endpoint.model.trim())
+                .into(),
+            estimated_cost_rmb: total_tokens as f64 * options.price_per_million_rmb.max(0.0)
+                / 1_000_000.0,
+        });
+    }
+}
+
+/// Encode the request's images at the given degrade level. L3 thins large image
+/// sets to at most three evenly spaced entries (batch/sparse fallback).
+async fn prepare_images(
+    token: &tokio_util::sync::CancellationToken,
+    level: DegradeLevel,
+    image_paths: &[String],
+    base_width: u32,
+    base_quality: u8,
+) -> Result<(Vec<String>, usize, usize)> {
+    if image_paths.is_empty() {
+        return Ok((Vec::new(), 0, 0));
+    }
+    let width = if level == DegradeLevel::L0 {
+        base_width
+    } else {
+        level.width()
+    };
+    let quality = if level == DegradeLevel::L0 {
+        base_quality
+    } else {
+        level.quality()
+    };
+    let selected: Vec<String> = if level >= DegradeLevel::L3 && image_paths.len() > 3 {
+        let count = image_paths.len();
+        (0..3)
+            .map(|index| index * count / 3)
+            .filter(|index| *index < count)
+            .map(|index| image_paths[index].clone())
+            .collect()
+    } else {
+        image_paths.to_vec()
+    };
     let worker_token = token.clone();
     let encoded = tokio::task::spawn_blocking(move || {
-        image_paths
+        selected
             .iter()
             .map(|path| {
                 if worker_token.is_cancelled() {
                     return Err(anyhow!("任务已取消"));
                 }
-                encode_image_data_url(Path::new(path), resize_max_width, jpeg_quality)
+                encode_image_data_url(Path::new(path), width, quality)
             })
             .collect::<Result<Vec<_>>>()
     });
@@ -555,79 +1015,16 @@ pub async fn call_vision_model_with_options(
         _ = token.cancelled() => return Err(anyhow!("任务已取消")),
         result = encoded => result.context("编码图片任务失败")??,
     };
-    let detail_mode = match endpoint.image_detail.as_str() {
-        "low" => "low",
-        "auto" => "auto",
-        _ => "high",
-    };
-    let mut content_parts = vec![json!({ "type": "text", "text": user_prompt })];
-    for data_url in images {
-        content_parts.push(
-            json!({ "type": "image_url", "image_url": { "url": data_url, "detail": detail_mode } }),
-        );
-    }
-    let mut messages = Vec::new();
-    if !system_prompt.trim().is_empty() {
-        messages.push(json!({ "role": "system", "content": system_prompt }));
-    }
-    // Text-only merge and connectivity probes also work with providers rejecting array content.
-    let user_content = if content_parts.len() == 1 {
-        Value::String(user_prompt.into())
-    } else {
-        Value::Array(content_parts)
-    };
-    messages.push(json!({ "role": "user", "content": user_content }));
-    let mut body = json!({ "model": endpoint.model.trim(), "messages": messages,
-        "temperature": endpoint.temperature, "max_tokens": endpoint.max_tokens });
-    if STREAM_CALLBACK.try_with(|_| ()).is_ok() {
-        body["stream"] = json!(true);
-        body["stream_options"] = json!({"include_usage":true});
-    }
-    let parsed = request_json(
-        &client,
-        &chat_completions_url(&endpoint.base_url),
-        &endpoint.api_key,
-        Some(&body),
-        options,
-    )
-    .await?;
-    let content = parsed
-        .pointer("/choices/0/message/content")
-        .ok_or_else(|| anyhow!("模型返回中缺少 choices[0].message.content"))?;
-    let content = if let Some(text) = content.as_str() {
-        text.into()
-    } else if let Some(parts) = content.as_array() {
-        parts
-            .iter()
-            .filter_map(|part| part.get("text").and_then(Value::as_str))
-            .collect::<Vec<_>>()
-            .join("\n")
-    } else {
-        return Err(anyhow!("模型返回的 message.content 不是有效文本"));
-    };
-    if content.trim().is_empty() {
-        return Err(anyhow!("模型返回空文本，未保存为已完成结果"));
-    }
-    let usage = response_usage(&parsed);
-    let total_tokens = usage.total_tokens;
-    Ok(VisionCallResult {
-        content,
-        usage,
-        elapsed_ms: t0.elapsed().as_millis() as u64,
-        model_used: parsed
-            .get("model")
-            .and_then(Value::as_str)
-            .unwrap_or(endpoint.model.trim())
-            .into(),
-        estimated_cost_rmb: total_tokens as f64 * options.price_per_million_rmb.max(0.0)
-            / 1_000_000.0,
-    })
+    let total_bytes = images.iter().map(|url| url.len()).sum();
+    let largest = images.iter().map(|url| url.len()).max().unwrap_or(0);
+    Ok((images, total_bytes, largest))
 }
 
 pub async fn fetch_provider_models(provider: &ProviderConfig) -> Result<Vec<String>> {
     let client = client_for(&provider.base_url, provider.timeout_sec)?;
     let options = VisionRequestOptions {
         headers: provider.headers.clone(),
+        provider_key: provider.id.clone(),
         ..Default::default()
     };
     let response = request_json(
@@ -636,6 +1033,7 @@ pub async fn fetch_provider_models(provider: &ProviderConfig) -> Result<Vec<Stri
         &provider.api_key,
         None,
         &options,
+        &provider.name,
     )
     .await?;
     let data = response
@@ -713,9 +1111,65 @@ pub async fn test_model_endpoint(endpoint: &ModelEndpoint) -> Result<String> {
     ))
 }
 
-/// Extract a JSON object from a raw or fenced model reply.
+/// Remove inline chain-of-thought blocks (```...```, <thinking>, <reasoning>)
+/// that reasoning models emit before the JSON body. An unclosed block (truncated
+/// output) drops everything after its opening tag.
+pub fn strip_reasoning_blocks(text: &str) -> String {
+    const OPENS: [&str; 3] = ["<think>", "<thinking>", "<reasoning>"];
+    const CLOSES: [&str; 3] = ["</think>", "</thinking>", "</reasoning>"];
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    'scan: while let Some(position) = rest.find('<') {
+        out.push_str(&rest[..position]);
+        let tail = &rest[position..];
+        for (open, close) in OPENS.iter().zip(CLOSES.iter()) {
+            if let Some(remainder) = tail.strip_prefix(open) {
+                match remainder.find(close) {
+                    Some(end) => {
+                        rest = &remainder[end + close.len()..];
+                    }
+                    None => return out, // truncated reasoning tail: drop the rest
+                }
+                continue 'scan;
+            }
+        }
+        out.push('<');
+        rest = &rest[position + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Repair trailing commas (",}" / ",]") that strict JSON parsers reject but some
+/// models emit inside large generated structures.
+fn repair_trailing_commas(json: &str) -> String {
+    let bytes = json.as_bytes();
+    let mut out = String::with_capacity(json.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if byte == b',' {
+            let mut peek = index + 1;
+            while peek < bytes.len() && (bytes[peek] == b' ' || bytes[peek] == b'\n' || bytes[peek] == b'\r' || bytes[peek] == b'\t') {
+                peek += 1;
+            }
+            if peek < bytes.len() && (bytes[peek] == b'}' || bytes[peek] == b']') {
+                index += 1; // skip the comma
+                continue;
+            }
+        }
+        out.push(byte as char);
+        index += 1;
+    }
+    out
+}
+
+/// Extract a JSON object from a raw or fenced model reply. Reasoning blocks are
+/// stripped first so reasoning-model replies still parse; trailing commas are
+/// repaired as a last resort before giving up.
 pub fn extract_json_value(text: &str) -> Option<Value> {
-    let trimmed = text.trim();
+    let cleaned = strip_reasoning_blocks(text);
+    let trimmed = cleaned.trim();
     if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
         if value.is_object() {
             return Some(value);
@@ -735,6 +1189,12 @@ pub fn extract_json_value(text: &str) -> Option<Value> {
     if let (Some(first), Some(last)) = (trimmed.find('{'), trimmed.rfind('}')) {
         if last > first {
             if let Ok(value) = serde_json::from_str::<Value>(&trimmed[first..=last]) {
+                if value.is_object() {
+                    return Some(value);
+                }
+            }
+            let repaired = repair_trailing_commas(&trimmed[first..=last]);
+            if let Ok(value) = serde_json::from_str::<Value>(&repaired) {
                 if value.is_object() {
                     return Some(value);
                 }
@@ -956,6 +1416,7 @@ mod tests {
             max_retries: 2,
             retry_base_delay_ms: 20,
             price_per_million_rmb: 20.0,
+            ..Default::default()
         };
         let notices = Arc::new(std::sync::Mutex::new(Vec::<runtime::RetryNotice>::new()));
         let observed = notices.clone();
@@ -1256,19 +1717,150 @@ mod tests {
         server.await.unwrap();
     }
 
-    #[test]
-    fn test_extract_json_fenced() {
-        let raw = "好的，结果如下：\n```json\n{\"title\": \"测试\", \"tags\": [\"a\"]}\n```\n希望有帮助。";
-        assert_eq!(extract_json_value(raw).unwrap()["title"], "测试");
+    #[tokio::test]
+    async fn payload_rejection_degrades_images_and_succeeds_smaller() {
+        // A real 2000x2000 noise JPEG so L0/L1 sizes differ measurably.
+        let root = std::env::temp_dir().join(format!("videoscan_degrade_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let big = root.join("big.jpg");
+        {
+            use image::imageops::FilterType;
+            let mut rng_state = 0x1234_5678u64;
+            let pixels: Vec<u8> = (0..2000 * 2000 * 3)
+                .map(|_| {
+                    rng_state = rng_state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    (rng_state >> 33) as u8
+                })
+                .collect();
+            let image = image::RgbImage::from_raw(2000, 2000, pixels).unwrap();
+            image::DynamicImage::ImageRgb8(image)
+                .resize(2000, 2000, FilterType::Nearest)
+                .save_with_format(&big, image::ImageFormat::Jpeg)
+                .unwrap();
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let sizes = Arc::new(std::sync::Mutex::new(Vec::<usize>::new()));
+        let observed = sizes.clone();
+        let server = tokio::spawn(async move {
+            for status in [413u16, 200] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let request = read_request(&mut socket).await;
+                let length = request
+                    .lines()
+                    .find(|line| line.to_ascii_lowercase().starts_with("content-length:"))
+                    .and_then(|line| line.split(':').nth(1))
+                    .and_then(|value| value.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                observed.lock().unwrap().push(length);
+                if status == 200 {
+                    respond(&mut socket, 200, ok_response()).await;
+                } else {
+                    respond(
+                        &mut socket,
+                        413,
+                        json!({"error":{"message":"request entity too large: payload"}}),
+                    )
+                    .await;
+                }
+            }
+        });
+        let endpoint = ModelEndpoint {
+            base_url: format!("http://{address}/v1"),
+            model: "vision".into(),
+            ..Default::default()
+        };
+        let options = VisionRequestOptions {
+            max_retries: 2,
+            retry_base_delay_ms: 1,
+            ..Default::default()
+        };
+        let notices = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let received = notices.clone();
+        let result = runtime::retry_scope(
+            Arc::new(move |notice| received.lock().unwrap().push(notice.message())),
+            call_vision_model_with_options(
+                &endpoint,
+                "",
+                "test",
+                &[big.to_string_lossy().into_owned()],
+                0,
+                95,
+                &options,
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.content, "OK");
+        server.await.unwrap();
+        let sizes = sizes.lock().unwrap();
+        assert_eq!(sizes.len(), 2, "413 后应降级重发一次");
+        assert!(sizes[0] > sizes[1], "L1 重发体积必须小于 L0: {} vs {}", sizes[0], sizes[1]);
+        let notices = notices.lock().unwrap();
+        assert!(
+            notices
+                .iter()
+                .any(|notice| notice.contains("L1")),
+            "降级事件必须透明告知用户: {notices:?}"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn gateway_disconnect_is_retried_and_recovers() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            // First connection: read the request then close without any response —
+            // a classic multi-hop proxy blip. Second connection succeeds.
+            let (mut socket, _) = listener.accept().await.unwrap();
+            read_request(&mut socket).await;
+            drop(socket);
+            let (mut socket, _) = listener.accept().await.unwrap();
+            read_request(&mut socket).await;
+            respond(&mut socket, 200, ok_response()).await;
+        });
+        let endpoint = ModelEndpoint {
+            base_url: format!("http://{address}/v1"),
+            model: "vision".into(),
+            ..Default::default()
+        };
+        let options = VisionRequestOptions {
+            max_retries: 1,
+            retry_base_delay_ms: 1,
+            ..Default::default()
+        };
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            call_vision_model_with_options(&endpoint, "", "test", &[], 0, 80, &options),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(result.content, "OK");
+        server.await.unwrap();
     }
 
     #[test]
-    fn test_extract_json_raw() {
-        assert_eq!(
-            extract_json_value("Result: {\"overall_summary\": \"hello\"} end").unwrap()
-                ["overall_summary"],
-            "hello"
+    fn extract_json_strips_reasoning_blocks_and_repairs_trailing_commas() {
+        let think_open = "<think>";
+        let think_close = "</think>";
+        let raw = format!(
+            "{open}先分析一下画面结构{close}
+```json
+{{\"title\": \"ok\",}}
+```",
+            open = think_open,
+            close = think_close
         );
+        let value = extract_json_value(&raw).expect("必须剥离思考块后解析 JSON");
+        assert_eq!(value["title"], "ok");
+        // Truncated, unclosed reasoning tail drops everything after the opening tag.
+        let truncated = format!("{open}让我想想…截断", open = think_open);
+        assert!(extract_json_value(&truncated).is_none());
+        // Trailing commas inside a bare object are repaired.
+        let bare = extract_json_value("结果：{\"overall_summary\": \"hello\",} 结束").unwrap();
+        assert_eq!(bare["overall_summary"], "hello");
     }
 
     #[test]

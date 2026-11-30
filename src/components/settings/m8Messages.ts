@@ -29,6 +29,8 @@ export const m8Messages:LocalMessages={
 "updater.pause":{zh:"先暂停所有运行任务并保存断点",en:"Pause active tasks and save checkpoints first"},
 "updater.pauseHint":{zh:"若有运行任务且未勾选，安装将被拒绝。暂停可能取消当前请求，请谨慎操作。",en:"Installation is rejected while tasks are active unless selected. Pausing may cancel current requests."},
 "updater.saveFirst":{zh:"更新源有未保存更改，请先点击右上角「保存更改」再检查更新。",en:"Update source changes are not saved. Save changes in the upper-right corner before checking."},
+  "updater.notConfigured":{zh:"尚未配置自定义发布仓库或更新清单：当前使用的是占位仓库，启动时已静默跳过自动检查。设置真实 owner/repo 或自定义 HTTPS 更新清单后即可正常检查。",en:"No custom release repo or manifest configured: the placeholder repo is silently skipped on startup. Set a real owner/repo or a custom HTTPS manifest to enable update checks."},
+  "updater.notConfiguredShort":{zh:"未配置更新源",en:"Source not configured"},
 "updater.preferences":{zh:"更新源与偏好",en:"Update sources & preferences"},"updater.source":{zh:"更新下载源",en:"Update source"},
 "updater.official":{zh:"GitHub 官方直连",en:"GitHub official"},"updater.ghProxy":{zh:"gh-proxy.com 国内加速",en:"gh-proxy.com mirror"},"updater.ghproxyNet":{zh:"ghproxy.net 备用加速",en:"ghproxy.net mirror"},"updater.custom":{zh:"自定义更新清单",en:"Custom update manifest"},
 "updater.repo":{zh:"GitHub 仓库（owner/repo）",en:"GitHub repository (owner/repo)"},"updater.manifest":{zh:"自定义 latest.json URL",en:"Custom latest.json URL"},

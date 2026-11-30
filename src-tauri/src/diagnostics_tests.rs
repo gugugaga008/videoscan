@@ -929,3 +929,41 @@ fn retention_and_export_ignore_symbolic_log_files_and_log_directory_links_are_re
         .is_err());
     assert!(fs::read_dir(outside).unwrap().next().is_none());
 }
+
+#[test]
+fn os_version_never_contains_replacement_characters() {
+    let value = os_version();
+    let text = serde_json::to_string(&value).unwrap();
+    assert!(
+        !text.contains('\u{FFFD}'),
+        "OS 版本信息必须 100% 无乱码: {text}"
+    );
+    assert!(
+        value
+            .get("text")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|text| !text.trim().is_empty()),
+        "OS 版本必须探测到非空文本"
+    );
+}
+
+#[test]
+fn provider_display_names_survive_while_secrets_stay_masked() {
+    // The real-world trap: a short apiKey equal to the provider name used to drag
+    // the display name into the global redaction set (name became ***REDACTED***).
+    let mut redactor = SecretRedactor::default();
+    redactor.collect(
+        &serde_json::json!([
+            { "id": "p1", "name": "magpie", "apiKey": "magpie", "headers": {} }
+        ]),
+        false,
+    );
+    let masked = redactor.text("供应商 magpie 请求失败（连接超时）", 0);
+    assert!(masked.contains("magpie"), "供应商显示名必须可读: {masked}");
+    // Long credentials still enter the global substring set and get masked.
+    let mut strict = SecretRedactor::default();
+    strict.add("sk-long-secret-key-123456");
+    let leaked = strict.text("上游返回 sk-long-secret-key-123456 无效", 0);
+    assert!(leaked.contains("***REDACTED***"), "长密钥必须严格打码: {leaked}");
+    assert!(!leaked.contains("123456"));
+}

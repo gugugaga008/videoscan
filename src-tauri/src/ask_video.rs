@@ -102,6 +102,9 @@ pub async fn ask(
         headers: route.provider.headers.clone(),
         max_retries: settings.concurrency.max_retries,
         retry_base_delay_ms: settings.concurrency.retry_base_delay_ms,
+        provider_key: route.provider.id.clone(),
+        request_cooldown_ms: settings.concurrency.request_cooldown_ms,
+        request_jitter_ms: settings.concurrency.request_jitter_ms,
         price_per_million_rmb: route.price_per_million_rmb,
     };
     let response=call_vision_model_with_options(&route.endpoint,"你是视频档案助手。仅基于提供的视频视觉记忆和总览图回答；不能确认时明确说明。涉及画面和事件时必须引用 [MM:SS] 时间点，不要猜测不存在的内容。",&prompt,&images,0,90,&options).await?;
@@ -111,6 +114,7 @@ pub async fn ask(
         video_id: video_id.into(),
         role: "user".into(),
         content: question.trim().into(),
+        reasoning_content: String::new(),
         citations: Vec::new(),
         created_at: now.clone(),
     };
@@ -118,6 +122,7 @@ pub async fn ask(
         id: uuid::Uuid::new_v4().to_string(),
         video_id: video_id.into(),
         role: "assistant".into(),
+        reasoning_content: response.reasoning_content,
         citations: parse_citations(&response.content),
         content: response.content,
         created_at: now,

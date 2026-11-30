@@ -646,6 +646,7 @@ fn durable_queue_reorder_recovery_retry_and_fk_cascades() {
         video_id: "a".into(),
         role: "user".into(),
         content: "问题".into(),
+        reasoning_content: String::new(),
         citations: Vec::new(),
         created_at: now(),
     };
@@ -741,6 +742,7 @@ fn chats_and_custom_presets_persist_update_and_clear_without_editing_builtins() 
         video_id: "v".into(),
         role: "assistant".into(),
         content: "请看[00:15]".into(),
+        reasoning_content: String::new(),
         citations: vec![ChatCitation {
             sec: 15.0,
             label: "店招".into(),

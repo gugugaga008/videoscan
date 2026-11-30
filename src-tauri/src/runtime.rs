@@ -2,9 +2,11 @@
 //! Queue workers scope the pipeline future; each operation acquires only its own channel.
 
 use anyhow::{anyhow, Result};
+use std::collections::HashMap;
 use std::future::Future;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
 
@@ -25,9 +27,14 @@ pub struct RetryNotice {
     pub delay_ms: u64,
     pub http_status: Option<u16>,
     pub reason: String,
+    /// When set, message() returns this text verbatim (e.g. adaptive degrade notes).
+    pub custom_message: Option<String>,
 }
 impl RetryNotice {
     pub fn message(&self) -> String {
+        if let Some(text) = &self.custom_message {
+            return text.clone();
+        }
         format!(
             "第 {}/{} 次重试 · {}，{} 秒后重试…",
             self.retry_attempt,
@@ -237,9 +244,140 @@ pub async fn acquire_vlm() -> Result<ChannelPermit> {
     acquire(false).await
 }
 
+/// Global per-provider request pacer: enforces a minimum cooldown plus random
+/// jitter between two requests to the same provider, spreads concurrent bursts
+/// (anti-429), and lets a 429 worker push the provider's next slot later so
+/// siblings stop hitting the same wall.
+pub struct ProviderPacer {
+    slots: Mutex<HashMap<String, Instant>>,
+}
+impl ProviderPacer {
+    /// Reserve this worker's slot atomically, then wait OUTSIDE the lock. The wait
+    /// is cancellable through both the task token and the graceful-stop signal.
+    pub async fn wait_turn(
+        &self,
+        provider_key: &str,
+        cooldown_ms: u64,
+        jitter_ms: u64,
+        token: &CancellationToken,
+        graceful: &CancellationToken,
+    ) -> Result<()> {
+        if provider_key.is_empty() || (cooldown_ms == 0 && jitter_ms == 0) {
+            return Ok(());
+        }
+        let gap = cooldown_ms + jitter_from_nanos(jitter_ms);
+        let wait_until = {
+            let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+            let now = Instant::now();
+            let slot = slots.get(provider_key).copied().unwrap_or(now).max(now);
+            slots.insert(provider_key.to_owned(), slot + Duration::from_millis(gap));
+            slot
+        };
+        if wait_until <= Instant::now() {
+            return Ok(());
+        }
+        tokio::select! {
+            biased;
+            _ = token.cancelled() => Err(anyhow!("任务已取消")),
+            _ = graceful.cancelled() => Err(GracefulPause.into()),
+            _ = tokio::time::sleep_until(tokio::time::Instant::from_std(wait_until)) => Ok(()),
+        }
+    }
+    /// A 429 pushes every other worker's next request for this provider back,
+    /// clamped to 2–15 s so one flaky endpoint cannot stall the whole queue.
+    pub fn penalize(&self, provider_key: &str, penalty_ms: u64) {
+        if provider_key.is_empty() {
+            return;
+        }
+        let penalty = Duration::from_millis(penalty_ms.clamp(2_000, 15_000));
+        let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        let next = Instant::now() + penalty;
+        slots
+            .entry(provider_key.to_owned())
+            .and_modify(|slot| *slot = (*slot).max(Instant::now()) + penalty)
+            .or_insert(next);
+    }
+}
+
+fn jitter_from_nanos(jitter_ms: u64) -> u64 {
+    if jitter_ms == 0 {
+        return 0;
+    }
+    let nanos = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|duration| duration.subsec_nanos() as u64)
+        .unwrap_or(0);
+    nanos % (jitter_ms + 1)
+}
+
+static PROVIDER_PACER: OnceLock<ProviderPacer> = OnceLock::new();
+pub fn provider_pacer() -> &'static ProviderPacer {
+    PROVIDER_PACER.get_or_init(|| ProviderPacer {
+        slots: Mutex::new(HashMap::new()),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn pacer_spreads_concurrent_requests_and_cancels_promptly() {
+        let token = CancellationToken::new();
+        let graceful = CancellationToken::new();
+        // Three same-provider requests: adjacent starts must be >= cooldown apart.
+        let mut times = Vec::new();
+        let mut handles = Vec::new();
+        for _ in 0..3 {
+            let request_token = token.clone();
+            let request_graceful = graceful.clone();
+            handles.push(tokio::spawn(async move {
+                provider_pacer()
+                    .wait_turn("pace-burst", 80, 0, &request_token, &request_graceful)
+                    .await
+                    .unwrap();
+                Instant::now()
+            }));
+        }
+        for handle in handles {
+            times.push(handle.await.unwrap());
+        }
+        times.sort();
+        assert!(
+            times[1].duration_since(times[0]) >= Duration::from_millis(70),
+            "相邻请求间隔应 >= 80ms（含调度容差）"
+        );
+        assert!(
+            times[2].duration_since(times[1]) >= Duration::from_millis(70),
+            "相邻请求间隔应 >= 80ms（含调度容差）"
+        );
+        // A cancellation during a long cooldown must return within 50 ms.
+        let occupy = CancellationToken::new();
+        provider_pacer()
+            .wait_turn("pace-cancel", 60_000, 0, &occupy, &CancellationToken::new())
+            .await
+            .unwrap(); // occupy the slot
+        let cancel_token = CancellationToken::new();
+        let waiting_token = cancel_token.clone();
+        let waiting = tokio::spawn(async move {
+            provider_pacer().wait_turn(
+                "pace-cancel",
+                60_000,
+                0,
+                &waiting_token,
+                &CancellationToken::new(),
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let started = Instant::now();
+        cancel_token.cancel();
+        let result = tokio::time::timeout(Duration::from_millis(50), waiting).await;
+        let elapsed = started.elapsed();
+        assert!(result.is_ok(), "冷却等待必须立即响应取消");
+        assert!(result.unwrap().unwrap().is_err());
+        assert!(elapsed < Duration::from_millis(50));
+    }
+
 
     #[tokio::test]
     async fn graceful_stop_interrupts_semaphore_wait_without_cancelling_http_token_or_leaking_slots(

@@ -413,9 +413,20 @@ async fn local_http_manifest_and_relative_redirect_are_supported() {
 #[tokio::test]
 async fn placeholder_and_404_are_not_reported_as_latest() {
     let (_dir, manager) = manager_fixture();
-    let placeholder = manager.check(None, None).await.unwrap_err();
-    assert!(placeholder.to_string().contains("占位"));
-    assert!(placeholder.to_string().contains("不能视为已是最新"));
+    // The placeholder repo is a SILENT not_configured result — never an error that
+    // would land in the diagnostic error_logs and fake-pollute the report.
+    let placeholder = manager.check(None, None).await.unwrap();
+    assert_eq!(placeholder.status, "not_configured");
+    assert!(!placeholder.has_update);
+    let logged = manager
+        .store
+        .with_connection(|conn| {
+            Ok(conn.query_row("SELECT COUNT(*) FROM error_logs", [], |row| {
+                row.get::<_, i64>(0)
+            })?)
+        })
+        .unwrap();
+    assert_eq!(logged, 0, "占位仓库静默跳过绝不写入 error_logs");
     let server = LocalServer::start(HashMap::new()).await;
     let not_found = manager
         .check(Some("official".into()), Some(server.url("/missing.json")))

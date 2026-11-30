@@ -374,6 +374,9 @@ mod desktop {
             settings.concurrency.max_extract_workers.clamp(1, 6);
         settings.concurrency.max_vlm_workers = settings.concurrency.max_vlm_workers.clamp(1, 10);
         settings.concurrency.max_retries = settings.concurrency.max_retries.min(5);
+        settings.concurrency.request_cooldown_ms =
+            settings.concurrency.request_cooldown_ms.min(60_000);
+        settings.concurrency.request_jitter_ms = settings.concurrency.request_jitter_ms.min(60_000);
         settings.picker.sheet_cols = settings.picker.sheet_cols.clamp(1, 5);
         settings.picker.sheet_rows = settings.picker.sheet_rows.clamp(1, 6);
         settings.picker.sample_fps = settings.picker.sample_fps.clamp(0.1, 30.0);

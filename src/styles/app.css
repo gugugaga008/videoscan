@@ -422,6 +422,12 @@
 
   .form-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
   .form-3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; }
+  .pacer-block { display: flex; flex-direction: column; gap: 12px; padding: 14px 16px; margin: 4px 0 2px; border: 1px solid var(--border); border-radius: 12px; background: var(--bg-card); }
+  .pacer-block .pacer-heading { display: flex; align-items: flex-start; gap: 10px; color: var(--accent); }
+  .pacer-block .pacer-heading h4 { margin: 0 0 3px; font-size: 13px; color: var(--text); }
+  .pacer-block .pacer-heading p { margin: 0; line-height: 1.6; }
+  .pacer-block .pacer-preview { padding: 8px 12px; border-radius: 8px; font-size: 12px; color: var(--text-muted); background: var(--bg-input); border: 1px dashed var(--border); }
+  .pacer-block .pacer-preview.active { color: var(--emerald, #34d399); border-color: currentColor; font-weight: 500; }
   .field { display: flex; flex-direction: column; gap: 5px; }
   .field label { font-size: 12px; color: var(--text-muted); font-weight: 500; }
   .field input, .field select, .field textarea {

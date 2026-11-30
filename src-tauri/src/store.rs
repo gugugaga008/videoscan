@@ -995,7 +995,7 @@ impl AppStore {
 
     pub fn list_video_chats(&self, video_id: &str) -> Result<Vec<ChatMessage>> {
         let inner = self.lock()?;
-        let mut stmt = inner.conn()?.prepare("SELECT id,video_id,role,content,citations_json,created_at FROM video_chats WHERE video_id=?1 ORDER BY created_at,rowid")?;
+        let mut stmt = inner.conn()?.prepare("SELECT id,video_id,role,content,reasoning_content,citations_json,created_at FROM video_chats WHERE video_id=?1 ORDER BY created_at,rowid")?;
         let rows = stmt
             .query_map([video_id], |r| {
                 Ok((
@@ -1005,16 +1005,18 @@ impl AppStore {
                     r.get::<_, String>(3)?,
                     r.get::<_, String>(4)?,
                     r.get::<_, String>(5)?,
+                    r.get::<_, String>(6)?,
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         rows.into_iter()
-            .map(|(id, video_id, role, content, citations, created_at)| {
+            .map(|(id, video_id, role, content, reasoning_content, citations, created_at)| {
                 Ok(ChatMessage {
                     id,
                     video_id,
                     role,
                     content,
+                    reasoning_content,
                     citations: serde_json::from_str(&citations)?,
                     created_at,
                 })
@@ -1034,7 +1036,7 @@ impl AppStore {
             "引用时间无效"
         );
         let inner = self.lock()?;
-        inner.conn()?.execute("INSERT INTO video_chats(id,video_id,role,content,citations_json,created_at) VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(id) DO UPDATE SET content=excluded.content,citations_json=excluded.citations_json WHERE video_chats.video_id=excluded.video_id AND video_chats.role=excluded.role", params![message.id,message.video_id,message.role,message.content,serde_json::to_string(&message.citations)?,message.created_at])?;
+        inner.conn()?.execute("INSERT INTO video_chats(id,video_id,role,content,reasoning_content,citations_json,created_at) VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(id) DO UPDATE SET content=excluded.content,reasoning_content=excluded.reasoning_content,citations_json=excluded.citations_json WHERE video_chats.video_id=excluded.video_id AND video_chats.role=excluded.role", params![message.id,message.video_id,message.role,message.content,message.reasoning_content,serde_json::to_string(&message.citations)?,message.created_at])?;
         Ok(())
     }
     pub fn clear_video_chats(&self, video_id: &str) -> Result<()> {
@@ -1238,6 +1240,12 @@ fn open_connection(path: &Path) -> Result<Connection> {
         tx.execute("INSERT INTO settings(key,value) VALUES('data_schema_version','1') ON CONFLICT(key) DO UPDATE SET value='1'", [])?;
     }
     tx.commit()?;
+    add_column(
+        &conn,
+        "video_chats",
+        "reasoning_content",
+        "TEXT NOT NULL DEFAULT ''",
+    )?;
     Ok(conn)
 }
 fn add_column(conn: &Connection, table: &str, column: &str, ddl: &str) -> Result<()> {

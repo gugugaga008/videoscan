@@ -1639,7 +1639,7 @@ where
     // Compose overview contact sheet(s)
     let sheet_quality = cfg
         .sheet_quality
-        .unwrap_or(if mode == "precise" { 100 } else { 70 })
+        .unwrap_or(if mode == "precise" { 88 } else { 70 })
         .clamp(10, 100);
     on_log(
         0.84,

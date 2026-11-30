@@ -168,7 +168,7 @@ export interface ErrorLogItem {
 }
 export interface ErrorCategoryStat { category:string;label:string;count:number;latestAt:string;topSuggestion:string;actionTarget:string }
 export interface ErrorAnalysisReport {totalErrors:number;windowDays:number;healthLevel:string;headline:string;categories:ErrorCategoryStat[];recentErrors:ErrorLogItem[]}
-export interface UpdateCheckResult {currentVersion:string;latestVersion:string;hasUpdate:boolean;pubDate:string|null;releaseNotes:string;downloadUrl:string;mirrorUrl:string;sha256:string|null;sizeBytes:number|null;downloadedPath:string|null}
+export interface UpdateCheckResult {status:"ok"|"not_configured"|string;currentVersion:string;latestVersion:string;hasUpdate:boolean;pubDate:string|null;releaseNotes:string;downloadUrl:string;mirrorUrl:string;sha256:string|null;sizeBytes:number|null;downloadedPath:string|null}
 export interface UpdateDownloadProgress {stage:string;downloadedBytes:number;totalBytes:number;percent:number;speedBps:number;message:string}
 
 export interface AppSettings {

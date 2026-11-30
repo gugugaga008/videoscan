@@ -133,8 +133,21 @@ pub fn sanitize_with_values(input: &str, values: &[String]) -> String {
 }
 
 #[derive(Default)]
-struct SecretRedactor {
+pub struct SecretRedactor {
     secrets: BTreeSet<String>,
+    /// Provider display names that must stay readable even when a short credential
+    /// (or an unfortunate apiKey like "magpie") collides with the provider name.
+    protected_names: BTreeSet<String>,
+}
+impl SecretRedactor {
+    /// Register a display name that global substring replacement must never touch.
+    pub fn protect_display_name(&mut self, name: &str) {
+        let name = name.trim();
+        if !name.is_empty() {
+            self.protected_names.insert(name.to_owned());
+            self.protected_names.insert(name.to_ascii_lowercase());
+        }
+    }
 }
 fn normalized_key(key: &str) -> String {
     key.chars()
@@ -178,8 +191,23 @@ fn is_headers_key(key: &str) -> bool {
     )
 }
 impl SecretRedactor {
-    fn add(&mut self, secret: &str) {
+    pub(crate) fn add(&mut self, secret: &str) {
         if secret.is_empty() || secret == REDACTED {
+            return;
+        }
+        // A credential field that collides with a protected display name is masked
+        // at the field level (is_secret_key / headers handling) but must not enter
+        // the global substring set, or the provider's own name becomes unreadable.
+        if self.protected_names.contains(secret)
+            || self
+                .protected_names
+                .contains(&secret.to_ascii_lowercase())
+        {
+            return;
+        }
+        // Very short values are too risky as global substrings (they redact
+        // unrelated words); field-level masking still covers them.
+        if secret.chars().count() < 6 {
             return;
         }
         self.secrets.insert(secret.to_owned());
@@ -211,6 +239,15 @@ impl SecretRedactor {
     fn collect(&mut self, value: &Value, headers: bool) {
         match value {
             Value::Object(map) => {
+                // Display names are registered FIRST: a later apiKey equal to a
+                // provider name must never redact that name everywhere.
+                for (key, value) in map {
+                    if matches!(normalized_key(key).as_str(), "name" | "providername") {
+                        if let Value::String(text) = value {
+                            self.protect_display_name(text);
+                        }
+                    }
+                }
                 for (key, value) in map {
                     if headers || is_secret_key(key) {
                         self.collect_strings(value);
@@ -381,7 +418,7 @@ impl SecretRedactor {
             other => other,
         }
     }
-    fn text(&self, input: &str, depth: usize) -> String {
+    pub(crate) fn text(&self, input: &str, depth: usize) -> String {
         if depth > MAX_REDACTION_DEPTH {
             return REDACTED.into();
         }
@@ -985,6 +1022,7 @@ impl Diagnostics {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let redactor = SecretRedactor {
             secrets: state.known_secrets.clone(),
+            ..Default::default()
         };
         let clean = redactor.text(&format!("{error:#}"), 0);
         eprintln!("诊断日志维护失败：{clean}");
@@ -1007,6 +1045,7 @@ impl Diagnostics {
         let mut state = self.lock()?;
         let mut redactor = SecretRedactor {
             secrets: state.known_secrets.clone(),
+            ..Default::default()
         };
         for value in values {
             redactor.add(value);
@@ -1329,6 +1368,7 @@ fn refresh_redactor(
     let config = config_snapshot(conn)?;
     let mut redactor = SecretRedactor {
         secrets: state.known_secrets.clone(),
+        ..Default::default()
     };
     redactor.collect(&config.settings, false);
     redactor.collect(&config.providers, false);
@@ -1965,18 +2005,45 @@ fn tools_snapshot(settings: &AppSettings, root: &Path) -> Value {
 }
 fn os_version() -> Value {
     #[cfg(windows)]
-    let mut command = ffmpeg_installer::hidden_command(
-        std::env::var_os("COMSPEC").unwrap_or_else(|| "cmd.exe".into()),
-    );
-    #[cfg(windows)]
-    command.args(["/D", "/C", "ver"]);
+    {
+        // `cmd /C ver` emits the localized system code page (GBK on zh-CN), which
+        // used to produce mojibake like “Microsoft Windows [汾 10.0.19045]”.
+        // Query the pure-ASCII .NET version string instead; the fallback filters
+        // every non-ASCII byte so the report can never contain U+FFFD.
+        let mut command = ffmpeg_installer::hidden_command("powershell");
+        command.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "[System.Environment]::OSVersion.Version.ToString()",
+        ]);
+        if let Ok(text) = bounded_command(command) {
+            let ascii: String = text.chars().filter(|c| c.is_ascii_graphic() || *c == ' ').collect();
+            if !ascii.trim().is_empty() {
+                return json!({ "text": ascii.trim() });
+            }
+        }
+        let mut fallback = ffmpeg_installer::hidden_command(
+            std::env::var_os("COMSPEC").unwrap_or_else(|| "cmd.exe".into()),
+        );
+        fallback.args(["/D", "/C", "ver"]);
+        let text = match bounded_command(fallback) {
+            Ok(text) => text
+                .chars()
+                .filter(|c| c.is_ascii_graphic() || *c == ' ')
+                .collect::<String>(),
+            Err(error) => format!("{} ({error:#})", std::env::consts::OS),
+        };
+        return json!({ "text": text.trim() });
+    }
     #[cfg(not(windows))]
-    let mut command = ffmpeg_installer::hidden_command("uname");
-    #[cfg(not(windows))]
-    command.args(["-s", "-r"]);
-    match bounded_command(command) {
-        Ok(text) => json!({ "text": text.trim() }),
-        Err(error) => json!({ "text": std::env::consts::OS, "probeError": format!("{error:#}") }),
+    {
+        let mut command = ffmpeg_installer::hidden_command("uname");
+        command.args(["-s", "-r"]);
+        match bounded_command(command) {
+            Ok(text) => json!({ "text": text.trim() }),
+            Err(error) => json!({ "text": std::env::consts::OS, "probeError": format!("{error:#}") }),
+        }
     }
 }
 

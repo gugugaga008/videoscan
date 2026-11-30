@@ -64,6 +64,9 @@ impl Default for UpdaterSettings {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateCheckResult {
+    /// "ok" | "not_configured" — the latter means the placeholder repo was
+    /// silently skipped so startup checks never pollute the error log.
+    pub status: String,
     pub current_version: String,
     pub latest_version: String,
     pub has_update: bool,
@@ -74,6 +77,23 @@ pub struct UpdateCheckResult {
     pub sha256: Option<String>,
     pub size_bytes: Option<u64>,
     pub downloaded_path: Option<String>,
+}
+impl UpdateCheckResult {
+    fn not_configured(current_version: &str) -> Self {
+        Self {
+            status: "not_configured".into(),
+            current_version: current_version.into(),
+            latest_version: String::new(),
+            has_update: false,
+            pub_date: None,
+            release_notes: String::new(),
+            download_url: String::new(),
+            mirror_url: String::new(),
+            sha256: None,
+            size_bytes: None,
+            downloaded_path: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -192,10 +212,11 @@ impl UpdaterManager {
                 mode != "custom",
                 "自定义更新源模式必须填写完整的 manifest URL"
             );
-            ensure!(
-                settings.repo != DEFAULT_REPO,
-                "默认仓库 {DEFAULT_REPO} 是尚未配置正式发布源的占位，不能视为已是最新版本；请设置真实 owner/repo 或自定义 HTTPS 更新清单"
-            );
+            if settings.repo == DEFAULT_REPO {
+                // Placeholder repo: a silent skip, never an error written to the
+                // diagnostic error log. The settings page shows a gentle hint.
+                return Ok(UpdateCheckResult::not_configured(env!("CARGO_PKG_VERSION")));
+            }
             format!(
                 "https://api.github.com/repos/{}/releases/latest",
                 settings.repo
@@ -221,6 +242,7 @@ impl UpdaterManager {
             .validated_cache(&area, &latest, kind, &release.url, expected.as_deref())
             .await?;
         Ok(UpdateCheckResult {
+            status: "ok".into(),
             current_version: current.to_string(),
             latest_version: latest.to_string(),
             has_update: latest.cmp_precedence(&current).is_gt(),

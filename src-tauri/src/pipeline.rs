@@ -178,9 +178,13 @@ fn parse_overview_json(
             .unwrap_or_default()
     };
     let range = |item: &Value| {
-        let start = json_f64(item, "start_sec").clamp(0.0, duration.max(0.0));
-        let end = json_f64(item, "end_sec").clamp(start, duration.max(start));
-        ((start * 10.0).round() / 10.0, (end * 10.0).round() / 10.0)
+        let dur = duration.max(0.0);
+        // floor + double clamp guarantees 0.0 <= start <= end <= duration even
+        // when the model replies with 25.98/26.0 for a 25.96 s video (V12-02).
+        let start = ((json_f64(item, "start_sec").clamp(0.0, dur) * 10.0).floor() / 10.0).clamp(0.0, dur);
+        let end =
+            ((json_f64(item, "end_sec").clamp(start, dur) * 10.0).floor() / 10.0).clamp(start, dur);
+        (start, end)
     };
     let timeline = entries("timeline")
         .iter()
@@ -417,6 +421,9 @@ fn request_options(settings: &AppSettings, route: &ResolvedModelRoute) -> Vision
         headers: route.provider.headers.clone(),
         max_retries: settings.concurrency.max_retries,
         retry_base_delay_ms: settings.concurrency.retry_base_delay_ms,
+        provider_key: route.provider.id.clone(),
+        request_cooldown_ms: settings.concurrency.request_cooldown_ms,
+        request_jitter_ms: settings.concurrency.request_jitter_ms,
         price_per_million_rmb: route.price_per_million_rmb,
     }
 }
@@ -916,6 +923,76 @@ fn detail_prompts(
     )
 }
 
+/// Heals model-produced segment timestamps instead of failing the whole video
+/// (spec §2.1): NaN/inf dropped with a warning; reversed ranges swapped;
+/// out-of-bounds clamped; too-short ranges widened toward 2 s inside the video.
+/// Returns the healed segments plus human-readable warnings for the log feed.
+pub fn sanitize_detail_segments(
+    segments: Vec<DetailSegment>,
+    duration: f64,
+) -> (Vec<DetailSegment>, Vec<String>) {
+    let duration = duration.max(0.0);
+    let mut healed = Vec::with_capacity(segments.len());
+    let mut warnings = Vec::new();
+    for mut segment in segments {
+        if !segment.start_sec.is_finite() || !segment.end_sec.is_finite() {
+            warnings.push(format!(
+                "细节片段「{}」的起止时间含非数值，已自动跳过",
+                segment.label
+            ));
+            continue;
+        }
+        let raw_start = segment.start_sec;
+        let raw_end = segment.end_sec;
+        let mut start = raw_start.clamp(0.0, duration);
+        let mut end = raw_end.clamp(0.0, duration);
+        if raw_start > raw_end {
+            std::mem::swap(&mut start, &mut end);
+            warnings.push(format!(
+                "细节片段「{}」起止时间写反（{start:.1}s ~ {end:.1}s），已自动交换",
+                segment.label
+            ));
+        } else if start < 0.0 || end > duration + 1e-9 {
+            warnings.push(format!(
+                "细节片段「{}」超出视频范围（{start:.1}s ~ {end:.1}s），已自动修正到 [0, {:.2}s]",
+                segment.label,
+                duration
+            ));
+        }
+        if end - start < 0.5 && duration > 0.0 {
+            // Widen short/zero-length segments around their midpoint to about 2 s.
+            let mid = (start + end) / 2.0;
+            start = (mid - 1.0).max(0.0);
+            end = (mid + 1.0).min(duration);
+            if end - start < 0.5 {
+                start = 0.0;
+                end = duration;
+            }
+            if end - start >= 0.5 {
+                warnings.push(format!(
+                    "细节片段「{}」时长过短，已自动扩展为 {:.1}s ~ {:.1}s",
+                    segment.label, start, end
+                ));
+            }
+        }
+        if duration > 0.0 && end - start < 0.5 {
+            warnings.push(format!(
+                "细节片段「{}」时长过短且无法在视频内扩展，已自动跳过",
+                segment.label
+            ));
+            continue;
+        }
+        if (start - segment.start_sec).abs() > 1e-9
+            || (end - segment.end_sec).abs() > 1e-9
+        {
+            segment.start_sec = start;
+            segment.end_sec = end;
+        }
+        healed.push(segment);
+    }
+    (healed, warnings)
+}
+
 fn merge_tags_dedup(base: &[String], details: &[SegmentDetailResult]) -> Vec<String> {
     let mut tags = Vec::new();
     for tag in base
@@ -985,21 +1062,40 @@ where
     if !duration.is_finite() || duration <= 0.0 {
         return Err(anyhow!("视频时长无效，请重新读取视频"));
     }
-    let segments: Vec<_> = overview
-        .detail_segments
+    // Stage-2 entry self-healing (V12-02): never abort a video because the model
+    // produced 26.0 for a 25.96 s clip. Heal, warn, persist back, and continue.
+    let (segments_all, warnings) = sanitize_detail_segments(overview.detail_segments.clone(), duration);
+    for warning in warnings {
+        emit_progress(callback, &record.id, "detail", 0.0, &warning, "warn");
+    }
+    if segments_all != overview.detail_segments {
+        let mut healed_overview = overview.clone();
+        healed_overview.detail_segments = segments_all.clone();
+        record.overview = Some(healed_overview);
+        persist(store, record)?;
+    }
+    let segments: Vec<_> = segments_all
         .iter()
         .filter(|segment| segment.enabled)
         .take(settings.detail_extraction.max_segments.max(1))
         .cloned()
         .collect();
-    if segments.iter().any(|segment| {
-        !segment.start_sec.is_finite()
-            || !segment.end_sec.is_finite()
-            || segment.start_sec < 0.0
-            || segment.end_sec <= segment.start_sec
-            || segment.end_sec > duration + 0.01
-    }) {
-        return Err(anyhow!("细节片段的起止时间超出视频范围"));
+    // Zero valid segments: skip stage 2 entirely and complete via overview merge.
+    if segments.is_empty() {
+        record.status = "detailing".into();
+        record.error_message = None;
+        record.enriched = Some(fallback_merge(&overview, &[]));
+        record.status = "completed".into();
+        persist(store, record)?;
+        emit_progress(
+            callback,
+            &record.id,
+            "enrich",
+            1.0,
+            "没有可执行的细节片段，已基于总览直接完成融合",
+            "info",
+        );
+        return Ok(());
     }
     record.status = "detailing".into();
     record.error_message = None;
@@ -1459,6 +1555,60 @@ where
 mod tests {
     use super::*;
     use crate::frame_picker::hidden_cmd;
+    fn segment(start: f64, end: f64) -> DetailSegment {
+        DetailSegment {
+            id: Uuid::new_v4().to_string(),
+            start_sec: start,
+            end_sec: end,
+            label: "测试片段".into(),
+            reason: "r".into(),
+            priority: "high".into(),
+            enabled: true,
+        }
+    }
+
+    #[test]
+    fn detail_segment_timestamps_are_healed_never_fatal() {
+        let duration = 25.96;
+        // The exact V12-02 production killer plus reversed and ultra-short ranges.
+        let (healed, warnings) = sanitize_detail_segments(
+            vec![segment(20.0, 26.0), segment(10.0, 5.0), segment(3.0, 3.05)],
+            duration,
+        );
+        assert_eq!(healed.len(), 3);
+        assert_eq!(healed[0].start_sec, 20.0);
+        assert!(healed[0].end_sec <= duration, "26.0 must clamp below {duration}");
+        assert_eq!(healed[0].end_sec, 25.96);
+        assert!(healed[1].start_sec < healed[1].end_sec, "写反的片段必须被交换");
+        assert_eq!((healed[1].start_sec, healed[1].end_sec), (5.0, 10.0));
+        assert!(
+            healed[2].end_sec - healed[2].start_sec >= 0.5,
+            "超短片段应自动扩展到接近 2 秒"
+        );
+        assert!(!warnings.is_empty());
+        for segment in &healed {
+            assert!(segment.start_sec.is_finite() && segment.end_sec.is_finite());
+            assert!(segment.start_sec >= 0.0 && segment.end_sec <= duration + 1e-9);
+        }
+        // NaN / infinity are dropped with a warning instead of aborting the video.
+        let (dropped, warnings) =
+            sanitize_detail_segments(vec![segment(f64::NAN, 5.0), segment(1.0, f64::INFINITY)], duration);
+        assert!(dropped.is_empty());
+        assert_eq!(warnings.len(), 2);
+    }
+
+    #[test]
+    fn parse_overview_never_rounds_past_duration() {
+        // duration 25.96 with model end_sec 25.98 used to round UP to 26.0 and
+        // abort stage 2; it must now floor back inside the video range.
+        let raw = r#"{"title":"t","overall_summary":"s","detail_segments":[{"start_sec":25.0,"end_sec":25.98,"label":"a","reason":"r"}]}"#;
+        let overview = parse_overview_json(raw, 25.96, "f.mp4", "m".into(), TokenUsage::default(), 0);
+        assert_eq!(overview.detail_segments.len(), 1);
+        let segment = &overview.detail_segments[0];
+        assert_eq!(segment.end_sec, 25.9);
+        assert!(segment.end_sec <= 25.96 && segment.start_sec <= segment.end_sec);
+    }
+
     use std::collections::BTreeMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
