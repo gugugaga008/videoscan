@@ -849,6 +849,10 @@ fn is_sheet(name: &str) -> bool {
     name.starts_with("contact_sheet") || name.starts_with("detail_sheet")
 }
 fn cleanup_candidate(p: &Path) -> bool {
+    // The compatibility proxy is derived from the untouched source and can be rebuilt.
+    if file_name(p).eq_ignore_ascii_case("preview_proxy.mp4") {
+        return true;
+    }
     if !is_jpg(p) {
         return false;
     }

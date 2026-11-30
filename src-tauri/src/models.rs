@@ -3,6 +3,12 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VideoMeta {
+    #[serde(default)]
+    pub pix_fmt: String,
+    #[serde(default)]
+    pub profile: String,
+    #[serde(default)]
+    pub audio_codec: String,
     pub width: u32,
     pub height: u32,
     pub fps: f64,
@@ -1013,6 +1019,12 @@ pub struct MomentSearchHit {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct QueueTask {
+    #[serde(default)]
+    pub last_status_note: Option<String>,
+    #[serde(default)]
+    pub error_category: Option<String>,
+    #[serde(default)]
+    pub error_id: Option<String>,
     pub id: String,
     pub video_id: String,
     pub project_id: String,
@@ -1026,6 +1038,14 @@ pub struct QueueTask {
     pub created_at: String,
     pub updated_at: String,
 }
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchDeleteResult {
+    pub deleted_ids: Vec<String>,
+    pub skipped_running: Vec<String>,
+    pub failed: Vec<(String, String)>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct QueueSnapshot {

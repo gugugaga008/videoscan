@@ -75,16 +75,23 @@ fn legacy_schema_and_settings_migrate_idempotently_without_losing_records() {
         old.as_object_mut().unwrap().remove(key);
     }
     let conn = Connection::open(tmp.join("videoscan.db")).unwrap();
-    conn.execute_batch("CREATE TABLE settings(key TEXT PRIMARY KEY,value TEXT NOT NULL); CREATE TABLE videos(id TEXT PRIMARY KEY,file_path TEXT UNIQUE NOT NULL,filename TEXT NOT NULL,status TEXT NOT NULL,record_json TEXT NOT NULL,search_text TEXT NOT NULL,updated_at TEXT NOT NULL);").unwrap();
+    conn.execute_batch("CREATE TABLE settings(key TEXT PRIMARY KEY,value TEXT NOT NULL); CREATE TABLE videos(id TEXT PRIMARY KEY,file_path TEXT UNIQUE NOT NULL,filename TEXT NOT NULL,status TEXT NOT NULL,record_json TEXT NOT NULL,search_text TEXT NOT NULL,updated_at TEXT NOT NULL); CREATE TABLE task_queue(id TEXT PRIMARY KEY,video_id TEXT NOT NULL,project_id TEXT NOT NULL DEFAULT 'default',task_kind TEXT NOT NULL DEFAULT 'full',status TEXT NOT NULL DEFAULT 'queued',current_stage TEXT NOT NULL DEFAULT 'idle',progress REAL NOT NULL DEFAULT 0.0,position INTEGER NOT NULL DEFAULT 0,retry_count INTEGER NOT NULL DEFAULT 0,error_message TEXT,created_at TEXT NOT NULL,updated_at TEXT NOT NULL,FOREIGN KEY(video_id) REFERENCES videos(id) ON DELETE CASCADE);").unwrap();
     conn.execute("INSERT INTO settings VALUES('app_settings',?1)",[json!({"overviewModel":{"providerName":"旧供应商","baseUrl":"https://legacy.example/v1","apiKey":"secret","model":"legacy-model"}}).to_string()]).unwrap();
     conn.execute(
         "INSERT INTO videos VALUES(?1,?2,?3,'idle',?4,'',?5)",
         params![r.id, r.file_path, r.filename, old.to_string(), r.updated_at],
     )
     .unwrap();
+    conn.execute("INSERT INTO task_queue(id,video_id,status,current_stage,progress,created_at,updated_at) VALUES('legacy-task','legacy','paused','overview',0.5,'2025-01-01','2025-01-01')", []).unwrap();
     drop(conn);
     for _ in 0..2 {
         let store = AppStore::open(&tmp.0).unwrap();
+        let task = store.get_queue_task("legacy-task").unwrap().unwrap();
+        assert_eq!(task.current_stage, "overview");
+        assert_eq!(task.progress, 0.5);
+        assert!(task.last_status_note.is_none());
+        assert!(task.error_category.is_none());
+        assert!(task.error_id.is_none());
         let restored = store.get_video("legacy").unwrap().unwrap();
         assert_eq!(restored.project_id, "default");
         assert_eq!(restored.overview.unwrap().rendered_prompt, "");
@@ -380,6 +387,9 @@ fn projects_tags_and_search_indexes_stay_in_sync_through_edit_merge_rename_delet
             fps: 25.0,
             duration: 30.0,
             codec: "h264".into(),
+            pix_fmt: String::new(),
+            profile: String::new(),
+            audio_codec: String::new(),
             size_mb: 1.0,
         });
         r.source_folder = storage::display_path(&tmp.join("sources"));
@@ -756,6 +766,9 @@ fn cleanup_preserves_frames_used_as_cover_and_rejects_external_artifact_deletion
     let mut r = record("v", &tmp.join("v.mp4"), &output, "default");
     put(&output.join("frames/001.jpg"), b"cover");
     put(&output.join("frames/002.jpg"), b"rebuild");
+    put(&output.join("preview_proxy.mp4"), b"rebuild proxy");
+    put(&output.join("contact_sheet.jpg"), b"keep sheet");
+    put(&output.join("report.md"), b"keep report");
     r.cover_path = storage::display_path(&output.join("frames/001.jpg"));
     store.upsert_video(&r).unwrap();
     assert_eq!(
@@ -763,8 +776,11 @@ fn cleanup_preserves_frames_used_as_cover_and_rejects_external_artifact_deletion
             .cleanup_intermediate_frames(None)
             .unwrap()
             .deleted_files,
-        1
+        2
     );
+    assert!(!output.join("preview_proxy.mp4").exists());
+    assert!(output.join("contact_sheet.jpg").is_file());
+    assert!(output.join("report.md").is_file());
     assert!(output.join("frames/001.jpg").exists());
     r.output_dir = storage::display_path(&tmp.join("outside"));
     put(&tmp.join("outside/report.md"), b"protected outside");
@@ -772,4 +788,167 @@ fn cleanup_preserves_frames_used_as_cover_and_rejects_external_artifact_deletion
     assert!(store.delete_video("v", true).is_err());
     assert!(tmp.join("outside/report.md").is_file());
     assert!(store.get_video("v").unwrap().is_some());
+}
+
+#[test]
+fn queue_progress_is_one_row_and_cannot_change_a_paused_or_deleted_task() {
+    let tmp = TestDir::new();
+    let store = AppStore::open(&tmp.join("data")).unwrap();
+    for id in ["a", "b"] {
+        store
+            .upsert_video(&record(
+                id,
+                &tmp.join(&format!("{id}.mp4")),
+                &store.data_dir().join(id),
+                "default",
+            ))
+            .unwrap();
+    }
+    let tasks = store
+        .enqueue_tasks(&["a".into(), "b".into()], "full")
+        .unwrap();
+    let mut running = tasks[0].clone();
+    running.status = "running".into();
+    running.error_category = Some("network".into());
+    running.error_id = Some("reserved-diagnostic-id".into());
+    store.update_queue_task(&running).unwrap();
+    assert!(store
+        .update_task_progress(&running.id, "overview", 0.42, Some("HTTP 429 等待重试"))
+        .unwrap());
+    let updated = store.get_queue_task(&running.id).unwrap().unwrap();
+    assert_eq!(updated.progress, 0.42);
+    assert_eq!(
+        updated.last_status_note.as_deref(),
+        Some("HTTP 429 等待重试")
+    );
+    assert_eq!(updated.error_category.as_deref(), Some("network"));
+    assert_eq!(updated.error_id.as_deref(), Some("reserved-diagnostic-id"));
+    assert_eq!(
+        serde_json::to_value(store.get_queue_task(&tasks[1].id).unwrap().unwrap()).unwrap(),
+        serde_json::to_value(&tasks[1]).unwrap()
+    );
+    assert!(!store
+        .update_task_progress(&tasks[1].id, "detail", 0.8, None)
+        .unwrap());
+    let paused = store.set_queue_task_status(&running.id, "paused").unwrap();
+    assert!(!store
+        .update_task_progress(&running.id, "detail", 0.8, None)
+        .unwrap());
+    assert_eq!(
+        serde_json::to_value(store.get_queue_task(&running.id).unwrap().unwrap()).unwrap(),
+        serde_json::to_value(&paused).unwrap()
+    );
+    let retried = store.retry_queue_task(&running.id).unwrap();
+    assert!(retried.last_status_note.is_none());
+    assert!(retried.error_category.is_none());
+    assert!(retried.error_id.is_none());
+    store.delete_video("a", false).unwrap();
+    assert!(!store
+        .update_task_progress(&running.id, "detail", 0.8, None)
+        .unwrap());
+    assert!(store.get_queue_task(&running.id).unwrap().is_none());
+}
+
+#[test]
+fn stale_worker_writes_preserve_project_moves_and_cannot_resurrect_deleted_videos() {
+    let tmp = TestDir::new();
+    let store = AppStore::open(&tmp.join("data")).unwrap();
+    let origin = project(&store, "原项目");
+    let target = project(&store, "目标项目");
+    let mut stale = record(
+        "a",
+        &tmp.join("a.mp4"),
+        &store.data_dir().join("a"),
+        &origin.id,
+    );
+    store.upsert_video(&stale).unwrap();
+    let mut stale_task = store
+        .enqueue_tasks(&["a".into()], "full")
+        .unwrap()
+        .remove(0);
+    store
+        .move_videos_to_project(&["a".into()], &target.id)
+        .unwrap();
+    store.delete_project(&origin.id, None).unwrap();
+    stale.status = "completed".into();
+    stale.overview = Some(overview(&["付费分析成果"]));
+    store.upsert_video(&stale).unwrap();
+    stale_task.status = "completed".into();
+    store.update_queue_task(&stale_task).unwrap();
+    let current = store.get_video("a").unwrap().unwrap();
+    assert_eq!(current.project_id, target.id);
+    assert_eq!(current.overview.unwrap().usage.total_tokens, 100);
+    assert_eq!(
+        store
+            .get_queue_task(&stale_task.id)
+            .unwrap()
+            .unwrap()
+            .project_id,
+        target.id
+    );
+    store.delete_video("a", false).unwrap();
+    assert!(store.upsert_video(&stale).is_err());
+    assert!(store.update_queue_task(&stale_task).is_err());
+    assert!(store.get_video("a").unwrap().is_none());
+    assert!(store.list_queue_tasks().unwrap().is_empty());
+}
+
+#[test]
+fn conditional_cover_and_metadata_patches_preserve_concurrent_analysis_and_reject_stale_paths() {
+    let tmp = TestDir::new();
+    let store = AppStore::open(&tmp.join("data")).unwrap();
+    let p = project(&store, "正在分析的项目");
+    let mut current = record("v", &tmp.join("v.mp4"), &store.data_dir().join("v"), &p.id);
+    current.status = "overviewing".into();
+    current.overview = Some(overview(&["分析中保存的成果"]));
+    store.upsert_video(&current).unwrap();
+    let meta: VideoMeta = serde_json::from_value(
+        json!({"width":1920,"height":1080,"fps":25.0,"duration":2.0,"codec":"h264","sizeMb":1.0}),
+    )
+    .unwrap();
+    let cover = storage::display_path(&Path::new(&current.output_dir).join("cover.jpg"));
+    assert!(!store
+        .patch_video_cover_if_current("v", "stale-source", &current.output_dir, &cover)
+        .unwrap());
+    assert!(!store
+        .patch_video_cover_if_current("v", &current.file_path, "stale-output", &cover)
+        .unwrap());
+    assert!(!store
+        .patch_video_metadata_if_current("v", "stale-source", &meta)
+        .unwrap());
+    assert!(store
+        .patch_video_cover_if_current("v", &current.file_path, &current.output_dir, &cover)
+        .unwrap());
+    assert!(store
+        .patch_video_metadata_if_current("v", &current.file_path, &meta)
+        .unwrap());
+    current.cover_path = cover.clone();
+    current.meta = Some(meta.clone());
+    let patched = store.get_video("v").unwrap().unwrap();
+    assert_eq!(
+        serde_json::to_value(&patched).unwrap(),
+        serde_json::to_value(&current).unwrap()
+    );
+    {
+        let inner = store.lock().unwrap();
+        assert_eq!(
+            inner
+                .conn()
+                .unwrap()
+                .query_row("SELECT cover_path FROM videos WHERE id='v'", [], |r| r
+                    .get::<_, String>(
+                    0
+                ))
+                .unwrap(),
+            cover
+        );
+    }
+    store.delete_video("v", false).unwrap();
+    assert!(!store
+        .patch_video_cover_if_current("v", &current.file_path, &current.output_dir, &cover)
+        .unwrap());
+    assert!(!store
+        .patch_video_metadata_if_current("v", &current.file_path, &meta)
+        .unwrap());
+    assert!(store.get_video("v").unwrap().is_none());
 }

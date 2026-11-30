@@ -17,9 +17,51 @@ pub struct RuntimeContext {
     pub vlm_active: Arc<AtomicUsize>,
 }
 
+#[derive(Debug, Clone)]
+pub struct RetryNotice {
+    /// Retry number after the initial attempt, starting at one.
+    pub retry_attempt: u32,
+    pub max_retries: u32,
+    pub delay_ms: u64,
+    pub http_status: Option<u16>,
+    pub reason: String,
+}
+impl RetryNotice {
+    pub fn message(&self) -> String {
+        format!(
+            "第 {}/{} 次重试 · {}，{} 秒后重试…",
+            self.retry_attempt,
+            self.max_retries,
+            self.reason,
+            self.delay_ms as f64 / 1000.0
+        )
+    }
+}
+pub type RetryReporter = Arc<dyn Fn(RetryNotice) + Send + Sync>;
+
+/// Optional handoff for M8. M6 supplies context without creating logs or a diagnostic store.
+#[derive(Debug, Clone)]
+pub struct TaskFailureNotice {
+    pub task_id: String,
+    pub video_id: String,
+    pub stage: String,
+    pub error_category: String,
+    pub raw_error: String,
+}
+pub type DiagnosticReporter = Arc<dyn Fn(TaskFailureNotice) -> Option<String> + Send + Sync>;
+
 tokio::task_local! {
     static CONTEXT: RuntimeContext;
     static FORCE_RESTART: bool;
+    static RETRY_REPORTER: RetryReporter;
+}
+
+/// Existing pipeline call sites inherit the reporter; no request-options changes are needed.
+pub async fn retry_scope<T>(reporter: RetryReporter, future: impl Future<Output = T>) -> T {
+    RETRY_REPORTER.scope(reporter, future).await
+}
+pub fn report_retry(notice: RetryNotice) {
+    let _ = RETRY_REPORTER.try_with(|reporter| reporter(notice));
 }
 
 /// Scope each queue task independently. spawn_blocking must explicitly receive token().

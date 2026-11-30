@@ -9,6 +9,9 @@ export type ReorderDirection = "up" | "down" | "top";
 export type MatchMode = "AND" | "OR";
 
 export interface VideoMeta {
+  pixFmt: string;
+  profile: string;
+  audioCodec: string;
   width: number;
   height: number;
   fps: number;
@@ -391,6 +394,9 @@ export interface TagStat {
 }
 
 export interface QueueTask {
+  lastStatusNote: string | null;
+  errorCategory: string | null;
+  errorId: string | null;
   id: string;
   videoId: string;
   projectId: string;
@@ -404,6 +410,14 @@ export interface QueueTask {
   createdAt: string;
   updatedAt: string;
 }
+
+export interface BatchDeleteResult { deletedIds: string[]; skippedRunning: string[]; failed: [string,string][] }
+export interface PlaybackInfo {
+  streamUrl: string; sourceUrl: string; proxyReady: boolean; proxyGenerating: boolean;
+  codec: string; pixFmt: string; webviewCompatible: boolean; incompatReason: string | null;
+}
+export interface CoverUpdate { videoId: string; coverPath: string }
+export interface PreviewProxyProgress { videoId: string; percent: number; stage: string; message: string }
 
 export interface QueueSnapshot {
   tasks: QueueTask[];

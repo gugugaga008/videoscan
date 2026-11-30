@@ -136,10 +136,22 @@ export default function App() {
   useEffect(() => {
     if (!api.isDesktop()) return;
     let disposed = false; const unlisteners: (() => void)[] = []; let videoTimer: ReturnType<typeof setTimeout> | undefined;
+    const pendingVideoIds=new Set<string>();
+    const previousTasks=new Map<string,{status:string;stage:string}>();
     const subscribe = (subscription: Promise<() => void>) => { void subscription.then(fn => { if (disposed) fn(); else unlisteners.push(fn); }).catch(error => { if (!disposed) notify(errorText(error)); }); };
-    const scheduleRefresh = () => { if (videoTimer) return; videoTimer = setTimeout(() => { videoTimer = undefined; void refreshVideos().catch(error => { if (!disposed) setDataError(errorText(error)); }); }, 650); };
-    subscribe(api.onProgress(event => { setEvents(previous => [...previous.slice(-499), event]); if (event.previewFramePath || /complet|done|enrich|sheet/.test(event.stage)) scheduleRefresh(); }));
-    subscribe(api.onQueueUpdated(snapshot => { setQueue(snapshot); scheduleRefresh(); }));
+    const scheduleRefresh = (videoId:string) => {
+      pendingVideoIds.add(videoId);if(videoTimer)return;
+      videoTimer=setTimeout(()=>{videoTimer=undefined;const ids=[...pendingVideoIds];pendingVideoIds.clear();
+        void Promise.all(ids.map(id=>api.getVideo(id))).then(records=>{if(disposed)return;const updates=new Map(records.filter((v):v is VideoRecord=>!!v).map(v=>[v.id,v]));
+          setVideos(previous=>previous.map(v=>updates.get(v.id)??v));const current=selectedRef.current;if(current&&updates.has(current.id))setSelectedVideo(updates.get(current.id)!);setRevision(value=>value+1);
+        }).catch(error=>{if(!disposed)setDataError(errorText(error));});
+      },400);
+    };
+    subscribe(api.onProgress(event => { setEvents(previous => [...previous.slice(-499), event]);if(event.stage==="extract_committed"||event.stage==="done")scheduleRefresh(event.videoId); }));
+    subscribe(api.onQueueUpdated(snapshot => { setQueue(snapshot);
+      for(const task of snapshot.tasks){const prev=previousTasks.get(task.id);if(!prev||prev.status!==task.status||prev.stage!==task.currentStage)scheduleRefresh(task.videoId);previousTasks.set(task.id,{status:task.status,stage:task.currentStage});}
+    }));
+    subscribe(api.onCoversUpdated(updates=>{const covers=new Map(updates.map(update=>[update.videoId,update.coverPath]));setVideos(previous=>previous.map(video=>covers.has(video.id)?{...video,coverPath:covers.get(video.id)!}:video));const current=selectedRef.current;if(current&&covers.has(current.id))setSelectedVideo({...current,coverPath:covers.get(current.id)!});}));
     subscribe(api.onInstallProgress(progress => setInstallProgress(progress)));
     subscribe(api.onFileDrop(paths => { if (paths === null) setDragActive(false); else if (paths.length === 0) setDragActive(true); else { setDragActive(false); void importPathsRef.current(paths); } }));
     return () => { disposed = true; unlisteners.forEach(fn => fn()); if (videoTimer) clearTimeout(videoTimer); };
@@ -162,7 +174,7 @@ export default function App() {
   const install = useCallback(async (url: string) => {
     if (installRef.current) return;
     installRef.current = true; setInstalling(true); setInstallProgress(null);
-    try { const status = await api.installFfmpegFromMirror(url); setTools(status); notify(t("deps.installed")); }
+    try { const status = await api.installFfmpegFromMirror(url); setTools(status);await api.backfillMissingCovers(); notify(t("deps.installed")); }
     catch (e) { setInstallProgress(previous => ({ stage: "error", downloadedBytes: previous?.downloadedBytes ?? 0, totalBytes: previous?.totalBytes ?? 0, percent: previous?.percent ?? 0, speedBps: 0, message: errorText(e) })); throw e; }
     finally { installRef.current = false; setInstalling(false); }
   }, [notify, t]);

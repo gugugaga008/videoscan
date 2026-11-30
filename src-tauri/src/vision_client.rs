@@ -245,6 +245,25 @@ fn client_for(base_url: &str, timeout_sec: u64) -> Result<reqwest::Client> {
     Ok(builder.build()?)
 }
 
+fn validate_credentials(
+    base_url: &str,
+    api_key: &str,
+    custom: &BTreeMap<String, String>,
+) -> Result<()> {
+    let url = validate_base_url(base_url)?;
+    let custom_auth = custom.iter().any(|(name, value)| {
+        ["authorization", "x-api-key", "api-key"]
+            .iter()
+            .any(|header| name.eq_ignore_ascii_case(header))
+            && !value.trim().is_empty()
+    });
+    // Local Ollama/OpenAI-compatible servers commonly run without credentials.
+    if !is_loopback_url(&url) && api_key.trim().is_empty() && !custom_auth {
+        return Err(anyhow!("API Key 为空，请在供应商设置中填写密钥后重试"));
+    }
+    Ok(())
+}
+
 fn request_headers(api_key: &str, custom: &BTreeMap<String, String>) -> Result<HeaderMap> {
     let mut headers = HeaderMap::new();
     if !api_key.trim().is_empty() {
@@ -306,12 +325,14 @@ async fn request_json(
     body: Option<&Value>,
     options: &VisionRequestOptions,
 ) -> Result<Value> {
+    validate_credentials(url, api_key, &options.headers)?;
     let headers = request_headers(api_key, &options.headers)?;
     let token = runtime::token();
     let retries = options.max_retries.min(5);
     for attempt in 0..=retries {
         runtime::check_cancelled()?;
         let mut retry_after = None;
+        let mut http_status = None;
         let result = {
             let _permit = runtime::acquire_vlm().await?;
             let mut request = if let Some(body) = body {
@@ -335,19 +356,29 @@ async fn request_json(
         };
         let error = match result {
             Ok((status, text)) if status.is_success() => {
-                return serde_json::from_str(&text).with_context(|| {
+                let parsed: Value = serde_json::from_str(&text).with_context(|| {
                     format!(
                         "解析模型返回 JSON 失败: {}",
                         text.chars().take(300).collect::<String>()
                     )
-                });
+                })?;
+                if let Some(error) = parsed.get("error").filter(|error| !error.is_null()) {
+                    return Err(anyhow!("模型接口报告错误：{error}"));
+                }
+                return Ok(parsed);
             }
             Ok((status, text)) => {
-                let error = anyhow!(
-                    "模型接口返回 HTTP {}：{}",
-                    status.as_u16(),
-                    text.chars().take(600).collect::<String>()
-                );
+                http_status = Some(status.as_u16());
+                let reason = match status.as_u16() {
+                    401 => "API Key 无效或已过期 (HTTP 401)".to_string(),
+                    403 => "API Key 无权限访问此模型 (HTTP 403)".to_string(),
+                    404 => {
+                        "模型名称或接口路径不存在 (HTTP 404)，请检查模型 ID 与 Base URL".to_string()
+                    }
+                    429 => "模型接口触发限流 (HTTP 429 Too Many Requests)".to_string(),
+                    _ => format!("模型接口返回 HTTP {}", status.as_u16()),
+                };
+                let error = anyhow!("{reason}：{}", text.chars().take(600).collect::<String>());
                 if !(status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error()) {
                     return Err(error);
                 }
@@ -362,7 +393,7 @@ async fn request_json(
                 if !error.is_timeout() || partial {
                     return Err(error).context("请求模型接口失败");
                 }
-                anyhow!("请求模型接口超时: {}", error)
+                anyhow::Error::new(error).context("请求模型接口超时")
             }
         };
         if attempt == retries {
@@ -376,6 +407,13 @@ async fn request_json(
         let delay = retry_after
             .map(|seconds| seconds.saturating_mul(1000).min(60_000))
             .unwrap_or(delay);
+        runtime::report_retry(runtime::RetryNotice {
+            retry_attempt: attempt + 1,
+            max_retries: retries,
+            delay_ms: delay,
+            http_status,
+            reason: format!("{error:#}"),
+        });
         tokio::select! {
             biased;
             _ = token.cancelled() => return Err(anyhow!("任务已取消")),
@@ -418,6 +456,9 @@ pub async fn call_vision_model_with_options(
     if endpoint.model.trim().is_empty() {
         return Err(anyhow!("请先在设置中填写视觉模型名称 (model)"));
     }
+    validate_credentials(&endpoint.base_url, &endpoint.api_key, &options.headers)?;
+    // Reject invalid custom headers before reading or encoding any images.
+    request_headers(&endpoint.api_key, &options.headers)?;
     let client = client_for(&endpoint.base_url, endpoint.timeout_sec)?;
     let t0 = Instant::now();
     let image_paths = image_paths.to_vec();
@@ -787,9 +828,27 @@ mod tests {
             retry_base_delay_ms: 20,
             price_per_million_rmb: 20.0,
         };
-        let result = call_vision_model_with_options(&endpoint, "", "test", &[], 0, 80, &options)
-            .await
-            .unwrap();
+        let notices = Arc::new(std::sync::Mutex::new(Vec::<runtime::RetryNotice>::new()));
+        let observed = notices.clone();
+        let result = runtime::retry_scope(
+            Arc::new(move |notice| observed.lock().unwrap().push(notice)),
+            call_vision_model_with_options(&endpoint, "", "test", &[], 0, 80, &options),
+        )
+        .await
+        .unwrap();
+        {
+            let notices = notices.lock().unwrap();
+            assert_eq!(notices.len(), 2);
+            assert_eq!(notices[0].http_status, Some(429));
+            assert_eq!(notices[1].http_status, Some(503));
+            assert_eq!(notices[0].retry_attempt, 1);
+            assert_eq!(notices[1].retry_attempt, 2);
+            assert_eq!(notices[0].max_retries, 2);
+            assert_eq!(notices[0].delay_ms, 20);
+            assert_eq!(notices[1].delay_ms, 40);
+            assert!(notices[0].message().contains("HTTP 429"));
+            assert!(notices[0].message().contains("第 1/2 次重试"));
+        }
         assert_eq!(result.usage.total_tokens, 10);
         assert_eq!(result.content, "OK");
         assert!((result.estimated_cost_rmb - 0.0002).abs() < 0.000001);
@@ -818,6 +877,136 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn permanent_auth_and_model_errors_fail_without_backoff_or_retry_notice() {
+        for (status, reason) in [
+            (401, "API Key 无效或已过期"),
+            (403, "无权限"),
+            (404, "模型名称或接口路径不存在"),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let count = Arc::new(AtomicUsize::new(0));
+            let seen = count.clone();
+            let server = tokio::spawn(async move {
+                while let Ok((mut socket, _)) = listener.accept().await {
+                    read_request(&mut socket).await;
+                    seen.fetch_add(1, Ordering::SeqCst);
+                    respond(
+                        &mut socket,
+                        status,
+                        json!({"error":{"message":"permanent configuration error"}}),
+                    )
+                    .await;
+                }
+            });
+            let endpoint = ModelEndpoint {
+                base_url: format!("http://{address}/v1"),
+                model: "test".into(),
+                ..Default::default()
+            };
+            let options = VisionRequestOptions {
+                max_retries: 5,
+                retry_base_delay_ms: 60_000,
+                ..Default::default()
+            };
+            let notices = Arc::new(AtomicUsize::new(0));
+            let reported = notices.clone();
+            let error = tokio::time::timeout(
+                Duration::from_secs(2),
+                runtime::retry_scope(
+                    Arc::new(move |_| {
+                        reported.fetch_add(1, Ordering::SeqCst);
+                    }),
+                    call_vision_model_with_options(&endpoint, "", "test", &[], 0, 80, &options),
+                ),
+            )
+            .await
+            .expect("永久错误不可退避等待")
+            .unwrap_err();
+            assert!(format!("{error:#}").contains(reason));
+            assert!(format!("{error:#}").contains("permanent configuration error"));
+            assert_eq!(count.load(Ordering::SeqCst), 1);
+            assert_eq!(notices.load(Ordering::SeqCst), 0);
+            server.abort();
+            let _ = server.await;
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_url_and_empty_remote_key_fail_before_encoding_or_network() {
+        for (base_url, expected) in [
+            ("file:///invalid-api", "Base URL"),
+            ("https://provider.invalid/v1", "API Key 为空"),
+        ] {
+            let endpoint = ModelEndpoint {
+                base_url: base_url.into(),
+                model: "vision".into(),
+                api_key: String::new(),
+                ..Default::default()
+            };
+            let error =
+                call_vision_model(&endpoint, "", "test", &["missing-image.jpg".into()], 0, 80)
+                    .await
+                    .unwrap_err();
+            assert!(format!("{error:#}").contains(expected));
+            assert!(!format!("{error:#}").contains("读取图片失败"));
+        }
+        assert!(validate_credentials("http://localhost:11434/v1", "", &BTreeMap::new()).is_ok());
+        assert!(validate_credentials(
+            "https://provider.invalid/v1",
+            "",
+            &BTreeMap::from([("x-api-key".into(), "custom-key".into())])
+        )
+        .is_ok());
+    }
+
+    #[tokio::test]
+    async fn retry_notice_is_delivered_before_sleep_and_backoff_holds_no_http_slot() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            read_request(&mut socket).await;
+            respond(&mut socket, 429, json!({"error":"wait for quota"})).await;
+        });
+        let endpoint = ModelEndpoint {
+            base_url: format!("http://{address}/v1"),
+            model: "vision".into(),
+            ..Default::default()
+        };
+        let context = context();
+        let observed = context.clone();
+        let notices = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let received = notices.clone();
+        let options = VisionRequestOptions {
+            max_retries: 5,
+            retry_base_delay_ms: 60_000,
+            ..Default::default()
+        };
+        let reporter: runtime::RetryReporter = Arc::new(move |notice| {
+            assert_eq!(observed.vlm_active.load(Ordering::SeqCst), 0);
+            received.lock().unwrap().push(notice);
+            // Cancelling inside the notice proves it is delivered before the 60 second sleep.
+            observed.token.cancel();
+        });
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            runtime::scope(
+                context,
+                runtime::retry_scope(
+                    reporter,
+                    call_vision_model_with_options(&endpoint, "", "test", &[], 0, 80, &options),
+                ),
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(format!("{:#}", result.unwrap_err()).contains("取消"));
+        assert_eq!(notices.lock().unwrap().len(), 1);
+        server.await.unwrap();
     }
 
     #[tokio::test]

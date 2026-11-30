@@ -116,17 +116,17 @@ impl HiddenCommand {
         self
     }
 
-    fn stdout(&mut self, cfg: Stdio) -> &mut Self {
+    pub(crate) fn stdout(&mut self, cfg: Stdio) -> &mut Self {
         self.0.stdout(cfg);
         self
     }
 
-    fn stderr(&mut self, cfg: Stdio) -> &mut Self {
+    pub(crate) fn stderr(&mut self, cfg: Stdio) -> &mut Self {
         self.0.stderr(cfg);
         self
     }
 
-    fn spawn(&mut self) -> io::Result<WatchedChild> {
+    pub(crate) fn spawn(&mut self) -> io::Result<WatchedChild> {
         let token = blocking_token();
         if token.is_cancelled() {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "任务已取消"));
@@ -173,16 +173,16 @@ impl HiddenCommand {
     }
 }
 
-struct WatchedChild {
+pub(crate) struct WatchedChild {
     inner: Arc<Mutex<Child>>,
-    stdout: Option<ChildStdout>,
-    stderr: Option<ChildStderr>,
+    pub(crate) stdout: Option<ChildStdout>,
+    pub(crate) stderr: Option<ChildStderr>,
     done: Arc<(Mutex<bool>, Condvar)>,
     watcher: Option<thread::JoinHandle<()>>,
 }
 
 impl WatchedChild {
-    fn wait(&mut self) -> io::Result<ExitStatus> {
+    pub(crate) fn wait(&mut self) -> io::Result<ExitStatus> {
         loop {
             if let Some(status) = self
                 .inner
@@ -300,10 +300,8 @@ pub fn probe_video(video: &Path, ffprobe_bin: &str) -> Result<VideoMeta> {
         .args([
             "-v",
             "error",
-            "-select_streams",
-            "v:0",
             "-show_entries",
-            "stream=width,height,r_frame_rate,avg_frame_rate,codec_name:format=duration,size",
+            "stream=codec_type,width,height,r_frame_rate,avg_frame_rate,codec_name,pix_fmt,profile:format=duration,size",
             "-of",
             "json",
         ])
@@ -320,11 +318,21 @@ pub fn probe_video(video: &Path, ffprobe_bin: &str) -> Result<VideoMeta> {
     let data: serde_json::Value =
         serde_json::from_slice(&out.stdout).context("解析 ffprobe JSON 失败")?;
 
-    let stream = data
+    let streams = data
         .get("streams")
         .and_then(|s| s.as_array())
-        .and_then(|a| a.first())
         .ok_or_else(|| anyhow!("视频文件中未找到有效视频流"))?;
+    let stream = streams
+        .iter()
+        .find(|s| s.get("codec_type").and_then(|v| v.as_str()) == Some("video"))
+        .ok_or_else(|| anyhow!("视频文件中未找到有效视频流"))?;
+    let audio_codec = streams
+        .iter()
+        .find(|s| s.get("codec_type").and_then(|v| v.as_str()) == Some("audio"))
+        .and_then(|s| s.get("codec_name"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
 
     let parse_fps = |val: Option<&serde_json::Value>| -> f64 {
         let txt = match val.and_then(|v| v.as_str()) {
@@ -368,6 +376,17 @@ pub fn probe_video(video: &Path, ffprobe_bin: &str) -> Result<VideoMeta> {
         .unwrap_or(0);
 
     Ok(VideoMeta {
+        pix_fmt: stream
+            .get("pix_fmt")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+        profile: stream
+            .get("profile")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+        audio_codec,
         width: stream.get("width").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
         height: stream.get("height").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
         fps: (fps * 10000.0).round() / 10000.0,
@@ -379,6 +398,81 @@ pub fn probe_video(video: &Path, ffprobe_bin: &str) -> Result<VideoMeta> {
             .to_string(),
         size_mb: ((size_bytes as f64 / 1_048_576.0) * 100.0).round() / 100.0,
     })
+}
+
+/// Extract one small JPEG using input-side seek, retrying the first frame for short/sparse GOPs.
+/// Each invocation owns its temporary file, so simultaneous backfills cannot install partial JPEGs.
+pub fn extract_fast_cover(
+    video: &Path,
+    dest_jpg: &Path,
+    duration_hint: Option<f64>,
+    ffmpeg_bin: &str,
+) -> Result<()> {
+    check_cancelled()?;
+    let parent = dest_jpg
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent).context("无法创建封面目录")?;
+    let tmp = parent.join(format!(".cover-{}.tmp.jpg", uuid::Uuid::new_v4()));
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(tmp.clone());
+    let seek_sec = match duration_hint.filter(|d| d.is_finite() && *d > 0.0) {
+        Some(d) if d < 1.0 => 0.0,
+        Some(d) => (d * 0.1).clamp(0.5, 3.0),
+        None => 1.0,
+    };
+    let attempt = |seek: Option<f64>| -> Result<()> {
+        let _ = fs::remove_file(&tmp);
+        let mut cmd = hidden_cmd(ffmpeg_bin);
+        cmd.args(["-v", "error", "-nostdin", "-y"]);
+        if let Some(sec) = seek {
+            cmd.args(["-ss", &format!("{sec:.3}")]);
+        }
+        let out = cmd
+            .arg("-i")
+            .arg(video)
+            .args([
+                "-frames:v",
+                "1",
+                "-vf",
+                "scale='min(480,iw)':-2",
+                "-threads",
+                "1",
+                "-q:v",
+                "5",
+            ])
+            .arg(&tmp)
+            .output()
+            .with_context(|| format!("无法启动封面提取 FFmpeg ({ffmpeg_bin})"))?;
+        check_cancelled()?;
+        if !out.status.success() {
+            return Err(anyhow!(
+                "FFmpeg 封面提取失败 ({}): {}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        anyhow::ensure!(
+            fs::metadata(&tmp).map(|m| m.len() > 0).unwrap_or(false),
+            "FFmpeg 未输出有效封面"
+        );
+        let (width, height) = image::image_dimensions(&tmp).context("封面 JPEG 无法解码")?;
+        anyhow::ensure!(width > 0 && width <= 480 && height > 0, "封面尺寸无效");
+        Ok(())
+    };
+    if let Err(first) = attempt(Some(seek_sec)) {
+        check_cancelled()?;
+        attempt(None).with_context(|| format!("快速定位提取失败 ({first:#})；首帧回退仍失败"))?;
+    }
+    check_cancelled()?;
+    fs::rename(&tmp, dest_jpg).context("原子安装封面失败")?;
+    Ok(())
 }
 
 /// Pipe grayscale 256x144 raw frames from ffmpeg.
@@ -1885,6 +1979,76 @@ mod tests {
         );
         worker.join().unwrap();
         assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn real_ffmpeg_fast_cover_and_seek_fallback() {
+        let root = std::env::temp_dir().join(format!("videoscan-cover-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(root.clone());
+        let ffmpeg = resolve_binary("", "ffmpeg");
+        let ffprobe = resolve_binary("", "ffprobe");
+        let source = root.join("two-seconds.mp4");
+        let out = hidden_cmd(&ffmpeg)
+            .args([
+                "-v",
+                "error",
+                "-nostdin",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=s=640x360:r=12",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=44100",
+                "-t",
+                "2",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+            ])
+            .arg(&source)
+            .output()
+            .expect("真实 FFmpeg 是封面验收测试的必要依赖");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let meta = probe_video(&source, &ffprobe).unwrap();
+        assert_eq!(meta.codec, "h264");
+        assert_eq!(meta.pix_fmt, "yuv420p");
+        assert_eq!(meta.audio_codec, "aac");
+        assert!(!meta.profile.is_empty());
+        for (name, hint) in [
+            ("cover.jpg", Some(2.0)),
+            ("fallback.jpg", Some(120.0)),
+            ("short.jpg", Some(0.25)),
+        ] {
+            let dest = root.join(name);
+            extract_fast_cover(&source, &dest, hint, &ffmpeg).unwrap();
+            let (width, height) = image::image_dimensions(&dest).unwrap();
+            assert!(width > 0 && width <= 480 && height > 0);
+            assert!(fs::metadata(dest).unwrap().len() > 0);
+        }
+        assert!(!fs::read_dir(&root).unwrap().any(|e| e
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .contains(".tmp.")));
     }
 
     #[test]

@@ -1,8 +1,9 @@
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
-import { ArrowDown, ArrowRight, Pause, Play, Plus, Scissors } from "lucide-react";
+import { ArrowDown, ArrowRight, ExternalLink, Film, Pause, Play, Plus, Scissors } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent } from "react";
 import { useI18n } from "../../i18n";
-import type { DetailSegment, VideoRecord } from "../../types";
+import { api } from "../../api";
+import type { DetailSegment, PlaybackInfo, PreviewProxyProgress, VideoRecord } from "../../types";
 import { useStudio } from "./context";
 import { studioMessages } from "./messages";
 import type { StoryItem } from "./model";
@@ -11,7 +12,7 @@ import { activeStory, clampTime, clock, isInputTarget, numberText, parseTime, st
 
 export function TimelinePlayerMode({ active = true }: { active?: boolean }) {
   const { t } = useI18n(studioMessages);
-  const { video, busy, seekRequest, currentTime, setCurrentTime, perform, replaceVideo, refresh, exportClip, enqueue, notify } = useStudio();
+  const { video, busy, seekRequest, currentTime, setCurrentTime, perform, replaceVideo, refresh, exportClip, enqueue, notify, openFile } = useStudio();
   const player = useRef<HTMLVideoElement>(null);
   const feed = useRef<HTMLDivElement>(null);
   const cards = useRef(new Map<string, HTMLButtonElement>());
@@ -22,6 +23,23 @@ export function TimelinePlayerMode({ active = true }: { active?: boolean }) {
   const [layout, setLayout] = useState<"right" | "bottom">("right");
   const [follow, setFollow] = useState(true);
   const [mediaError, setMediaError] = useState("");
+  const [playback, setPlayback] = useState<PlaybackInfo | null>(null);
+  const [proxyProgress, setProxyProgress] = useState<PreviewProxyProgress | null>(null);
+  const [loadingPlayback, setLoadingPlayback] = useState(true);
+  const [fallback, setFallback] = useState(true);
+  const [mediaReady, setMediaReady] = useState(false);
+  const [failedImages, setFailedImages] = useState<Set<string>>(new Set());
+  const [loadedImage, setLoadedImage] = useState("");
+  const sourceKey = `${video.id}\n${video.filePath}\n${video.outputDir}`;
+  const sourceRef = useRef(sourceKey);
+  sourceRef.current = sourceKey;
+  const currentTimeRef = useRef(currentTime);
+  currentTimeRef.current = currentTime;
+  const playbackRef = useRef<PlaybackInfo | null>(null);
+  const resume = useRef({ sec: currentTime, play: false });
+  const switching = useRef(false);
+  const proxyRequest = useRef<object | null>(null);
+  const autoRequested = useRef(false);
   const [seekText, setSeekText] = useState("");
   const [clipStart, setClipStart] = useState(0);
   const [clipEnd, setClipEnd] = useState(Math.min(duration, 10));
@@ -32,25 +50,171 @@ export function TimelinePlayerMode({ active = true }: { active?: boolean }) {
   const currentStory = useMemo(() => activeStory(stories, currentTime), [stories, currentTime]);
   const bins = video.extraction?.bins ?? [];
   const segments = video.overview?.detailSegments ?? [];
+  const canPlay = Boolean(playback && !fallback && (playback.proxyReady || playback.webviewCompatible));
+  const generating = Boolean(playback?.proxyGenerating || proxyProgress?.stage === "generating");
+  const previewFrames = useMemo(() => [
+    ...(video.extraction?.frames ?? []),
+    ...video.detailResults.flatMap((detail) => detail.frames),
+  ].filter((frame) => frame.path && Number.isFinite(frame.timestamp) && !failedImages.has(frame.path))
+    .sort((a, b) => a.timestamp - b.timestamp), [video.extraction, video.detailResults, failedImages]);
+  const nearestFrame = previewFrames.reduce<(typeof previewFrames)[number] | null>((best, frame) =>
+    !best || Math.abs(frame.timestamp - currentTime) < Math.abs(best.timestamp - currentTime) ? frame : best, null);
+  const cover = [video.coverPath, video.extraction?.coverPath].find((path) => path && !failedImages.has(path));
+  const previewPath = nearestFrame?.path || cover || "";
+
+  const acceptPlaybackInfo = useCallback((info: PlaybackInfo) => {
+    const previous = playbackRef.current;
+    // An ensure response can arrive just after the completion event; keep the installed proxy.
+    if (previous?.proxyReady && !info.proxyReady) return;
+    if (previous?.streamUrl !== info.streamUrl) {
+      switching.current = true;
+      resume.current = { sec: currentTimeRef.current, play: resume.current.play || Boolean(player.current && !player.current.paused) };
+      setMediaReady(false);
+    }
+    playbackRef.current = info;
+    setPlayback(info);
+    if (info.proxyReady) {
+      setFallback(false);
+      setMediaError("");
+      setProxyProgress(null);
+    } else if (!info.webviewCompatible) setFallback(true);
+    else if (!previous) setFallback(false);
+  }, []);
+
+  const requestProxy = useCallback(async () => {
+    if (proxyRequest.current || playbackRef.current?.proxyGenerating) return;
+    const key = sourceKey;
+    const request = {};
+    proxyRequest.current = request;
+    setProxyProgress({ videoId: video.id, percent: 0, stage: "generating", message: "" });
+    try {
+      const info = await api.ensurePreviewProxy(video.id);
+      if (sourceRef.current === key) acceptPlaybackInfo(info);
+    } catch (cause) {
+      if (sourceRef.current === key) {
+        const info = playbackRef.current;
+        if (info) { playbackRef.current = { ...info, proxyGenerating: false }; setPlayback(playbackRef.current); }
+        setProxyProgress({ videoId: video.id, percent: 0, stage: "error", message: String(cause) });
+      }
+    } finally {
+      if (proxyRequest.current === request) proxyRequest.current = null;
+    }
+  }, [acceptPlaybackInfo, sourceKey, video.id]);
+
+  const triggerFallback = useCallback((message: string) => {
+    const element = player.current;
+    resume.current = { sec: currentTimeRef.current, play: resume.current.play || Boolean(element && !element.paused) };
+    switching.current = true;
+    element?.pause();
+    setPlaying(false);
+    setMediaReady(false);
+    setFallback(true);
+    setMediaError(message);
+  }, []);
+
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    const key = sourceKey;
+    playbackRef.current = null;
+    proxyRequest.current = null;
+    autoRequested.current = false;
+    setPlayback(null);
+    setProxyProgress(null);
+    setLoadingPlayback(true);
+    setFallback(true);
+    setMediaReady(false);
+    setMediaError("");
+    setFailedImages(new Set());
+    setLoadedImage("");
+    setDuration(video.meta?.duration ?? 0);
+    const load = async () => {
+      try {
+        const info = await api.getVideoPlaybackInfo(video.id);
+        if (!disposed && sourceRef.current === key) acceptPlaybackInfo(info);
+      } catch (cause) {
+        if (!disposed && sourceRef.current === key) setMediaError(t("studio.player.infoFailed", { message: String(cause) }));
+      } finally {
+        if (!disposed && sourceRef.current === key) setLoadingPlayback(false);
+      }
+    };
+    void api.onProxyProgress((event) => {
+      if (disposed || sourceRef.current !== key || event.videoId !== video.id) return;
+      if (event.stage === "ready") { void load(); return; }
+      setProxyProgress(event);
+      if (event.stage === "error") {
+        const info = playbackRef.current;
+        if (info) { playbackRef.current = { ...info, proxyGenerating: false }; setPlayback(playbackRef.current); }
+        setFallback(true);
+      }
+    }).then((off) => { if (disposed) off(); else unlisten = off; }).catch((cause) => {
+      if (!disposed) setMediaError(t("studio.player.progressFailed", { message: String(cause) }));
+    });
+    void load();
+    return () => { disposed = true; unlisten?.(); };
+  }, [acceptPlaybackInfo, sourceKey, t, video.id]);
+
+  useEffect(() => {
+    if (playback?.proxyGenerating) autoRequested.current = true;
+    if (!active || !playback || playback.webviewCompatible || playback.proxyReady || playback.proxyGenerating || autoRequested.current) return;
+    autoRequested.current = true;
+    void requestProxy();
+  }, [active, playback, requestProxy]);
+
+  // Recover if the completion event was emitted while this mode was being mounted.
+  useEffect(() => {
+    if (!generating) return;
+    const key = sourceKey;
+    let disposed = false;
+    let pending = false;
+    const timer = window.setInterval(() => {
+      if (pending) return;
+      pending = true;
+      void api.getVideoPlaybackInfo(video.id).then((info) => {
+        if (disposed || sourceRef.current !== key) return;
+        acceptPlaybackInfo(info);
+        if (!info.proxyReady && !info.proxyGenerating) {
+          setProxyProgress((last) => last?.stage === "error" ? last : { videoId: video.id, percent: 0, stage: "error", message: t("studio.player.proxyStopped") });
+        }
+      }).catch((cause) => {
+        if (!disposed && sourceRef.current === key) {
+          setProxyProgress({ videoId: video.id, percent: 0, stage: "error", message: String(cause) });
+          const info = playbackRef.current;
+          if (info) { playbackRef.current = { ...info, proxyGenerating: false }; setPlayback(playbackRef.current); }
+        }
+      }).finally(() => { pending = false; });
+    }, 1500);
+    return () => { disposed = true; window.clearInterval(timer); };
+  }, [acceptPlaybackInfo, generating, sourceKey, t, video.id]);
+
+  useEffect(() => {
+    if (!active || !canPlay || mediaReady) return;
+    const timer = window.setTimeout(() => triggerFallback(t("studio.player.decodeTimeout")), 12_000);
+    return () => window.clearTimeout(timer);
+  }, [active, canPlay, mediaReady, playback?.streamUrl, t, triggerFallback]);
 
   const play = useCallback(async () => {
     if (!player.current) return;
     try { await player.current.play(); }
-    catch (cause) { setMediaError(t("studio.player.playFailed", { message: String(cause) })); }
-  }, [t]);
+    catch (cause) {
+      if (cause instanceof DOMException && cause.name === "NotSupportedError") triggerFallback(t("studio.player.mediaError"));
+      else setMediaError(t("studio.player.playFailed", { message: String(cause) }));
+    }
+  }, [t, triggerFallback]);
 
   const localSeek = useCallback((sec: number, autoplay = false) => {
     const element = player.current;
-    if (!element || !Number.isFinite(sec)) return;
-    const total = Number.isFinite(element.duration) ? element.duration : duration;
+    if (!Number.isFinite(sec)) return;
+    const total = element && Number.isFinite(element.duration) ? element.duration : duration;
     const position = clampTime(sec, total);
-    if (element.readyState >= 1) element.currentTime = position;
+    resume.current = { sec: position, play: autoplay || resume.current.play };
+    if (element && element.readyState >= 1) element.currentTime = position;
     setCurrentTime(position);
-    if (autoplay) void play();
+    if (autoplay && element) void play();
   }, [duration, play, setCurrentTime]);
 
   const applyRequest = useCallback(() => {
-    if (!active || !seekRequest || appliedSeek.current === seekRequest.sequence || !player.current || player.current.readyState < 1) return;
+    if (!active || !seekRequest || appliedSeek.current === seekRequest.sequence) return;
     appliedSeek.current = seekRequest.sequence;
     localSeek(seekRequest.sec, seekRequest.play);
   }, [active, localSeek, seekRequest]);
@@ -147,32 +311,70 @@ export function TimelinePlayerMode({ active = true }: { active?: boolean }) {
     <div className={`sw-player-layout ${layout}`}>
       <div className="sw-player-column">
         <div className="sw-video-stage">
+          {(loadingPlayback || fallback || generating || proxyProgress?.stage === "error") && <div className="sw-compat-panel" aria-live="polite">
+            <strong>{t(loadingPlayback ? "studio.player.loadingInfo" : generating ? "studio.player.proxyGenerating" : "studio.player.fallbackTitle")}</strong>
+            {!loadingPlayback && playback && !playback.webviewCompatible && <p>{t("studio.player.compatReason", { codec: playback.codec, pixFmt: playback.pixFmt || t("studio.noData") })}</p>}
+            {generating && <div className="sw-compat-progress"><progress max={100} value={proxyProgress?.percent ?? 0} aria-label={t("studio.player.proxyGenerating")} /><span>{t("studio.player.proxyPercent", { percent: Math.round(proxyProgress?.percent ?? 0) })}</span></div>}
+            {proxyProgress?.stage === "error" && <p className="sw-error" role="alert">{t("studio.player.proxyFailed", { message: proxyProgress.message })}</p>}
+            <div className="sw-actions">
+              {!playback?.proxyReady && <button type="button" className="sw-button sw-primary" disabled={loadingPlayback || generating} onClick={() => void requestProxy()}>{t(proxyProgress?.stage === "error" ? "studio.player.retryProxy" : "studio.player.generateProxy")}</button>}
+              {playback?.proxyReady && fallback && <button type="button" className="sw-button" onClick={() => { setMediaReady(false); setFallback(false); setMediaError(""); }}>{t("studio.player.retryPlayback")}</button>}
+              <button type="button" className="sw-button" onClick={() => void openFile(video.filePath)}><ExternalLink size={14} />{t("studio.player.openSystem")}</button>
+            </div>
+          </div>}
           <div className="sw-video-wrap">
-            <video ref={player} src={convertFileSrc(video.filePath)} controls playsInline preload="metadata"
-              poster={video.coverPath || video.extraction?.coverPath ? convertFileSrc(video.coverPath || video.extraction?.coverPath || "") : undefined}
+            {canPlay ? <video key={playback!.streamUrl} ref={player} src={playback!.streamUrl} controls playsInline preload="auto"
               onLoadedMetadata={(event) => {
-                const total = event.currentTarget.duration;
+                const element = event.currentTarget;
+                if (element.videoWidth === 0 || element.videoHeight === 0) { triggerFallback(t("studio.player.zeroDimensions")); return; }
+                const total = element.duration;
                 if (Number.isFinite(total) && total > 0) setDuration(total);
-                event.currentTarget.playbackRate = speed;
+                element.playbackRate = speed;
+                element.currentTime = clampTime(resume.current.sec, Number.isFinite(total) ? total : duration);
+                setCurrentTime(element.currentTime);
                 setMediaError("");
                 applyRequest();
+                if (active && resume.current.play) void play();
               }}
-              onTimeUpdate={(event) => setCurrentTime(event.currentTarget.currentTime)}
-              onSeeking={(event) => setCurrentTime(event.currentTarget.currentTime)}
-              onPlay={() => setPlaying(true)} onPause={() => setPlaying(false)} onEnded={() => setPlaying(false)}
+              onLoadedData={(event) => {
+                if (event.currentTarget.videoWidth === 0 || event.currentTarget.videoHeight === 0) { triggerFallback(t("studio.player.zeroDimensions")); return; }
+                switching.current = false;
+                setMediaReady(true);
+              }}
+              onCanPlay={(event) => {
+                if (event.currentTarget.videoWidth === 0 || event.currentTarget.videoHeight === 0) { triggerFallback(t("studio.player.zeroDimensions")); return; }
+                switching.current = false;
+                setMediaReady(true);
+              }}
+              onWaiting={() => setMediaReady(false)}
+              onTimeUpdate={(event) => { if (event.currentTarget.readyState >= 1) setCurrentTime(event.currentTarget.currentTime); }}
+              onSeeking={(event) => { resume.current.sec = event.currentTarget.currentTime; setCurrentTime(event.currentTarget.currentTime); }}
+              onPlay={() => { resume.current.play = true; setPlaying(true); }}
+              onPause={() => { if (!switching.current) resume.current.play = false; setPlaying(false); }}
+              onEnded={() => { resume.current.play = false; setPlaying(false); }}
               onRateChange={(event) => setSpeed(event.currentTarget.playbackRate)}
-              onError={() => setMediaError(t("studio.player.mediaError"))}
-              aria-label={video.overview?.title || video.filename} />
+              onError={() => triggerFallback(t("studio.player.mediaError"))}
+              aria-label={video.overview?.title || video.filename} /> : <div className="sw-frame-fallback">
+              {previewPath ? <img key={previewPath} src={convertFileSrc(previewPath)} alt={nearestFrame ? t("studio.player.frameAt", { time: clock(nearestFrame.timestamp) }) : t("studio.player.coverPreview")}
+                style={{ opacity: loadedImage === previewPath ? 1 : 0 }}
+                onLoad={() => setLoadedImage(previewPath)}
+                onError={(event) => {
+                  event.currentTarget.style.display = "none";
+                  setFailedImages((previous) => new Set(previous).add(previewPath));
+                }} /> : <div className="sw-frame-empty"><Film size={32} aria-hidden="true" /><p>{t("studio.player.noPreviewFrames")}</p><p>{t("studio.player.fallbackHint")}</p></div>}
+              {previewPath && <span className="sw-frame-caption">{nearestFrame ? t("studio.player.frameAt", { time: clock(nearestFrame.timestamp) }) : t("studio.player.coverPreview")}</span>}
+            </div>}
             <div className="sw-player-hud">
               {currentStory && <span className="sw-hud-story">{t("studio.player.current", { title: currentStory.title })}</span>}
               <span>{t("studio.player.time", { current: clock(currentTime), total: clock(duration) })}</span>
             </div>
           </div>
+          {!canPlay && previewFrames.length > 0 && <p className="sw-frame-hint">{t("studio.player.galleryHint")}</p>}
           {mediaError && <div className="sw-alert" role="alert">{mediaError}</div>}
           <div className="sw-player-controls">
             <div className="sw-toolbar sw-controls-row">
               <div className="sw-actions">
-                <button type="button" className="sw-button sw-primary" onClick={togglePlay} disabled={duration <= 0}>{playing ? <Pause size={14} /> : <Play size={14} />}{t(playing ? "studio.player.pause" : "studio.player.play")}</button>
+                <button type="button" className="sw-button sw-primary" onClick={togglePlay} disabled={!canPlay || duration <= 0}>{playing ? <Pause size={14} /> : <Play size={14} />}{t(playing ? "studio.player.pause" : "studio.player.play")}</button>
                 {[-10, -5, 5, 10].map((seconds) => <button type="button" key={seconds} className="sw-button sw-small" aria-label={t("studio.player.skip", { seconds })} disabled={duration <= 0} onClick={() => localSeek(currentTime + seconds)}>{seconds > 0 ? "+" : ""}{seconds}</button>)}
                 <label className="sw-speed"><span className="sw-sr-only">{t("studio.player.speed")}</span><select value={speed} onChange={(event) => setSpeed(Number(event.target.value))}>
                   {Array.from(new Set([0.5, 1, 1.5, 2, 3, speed])).sort((a, b) => a - b).map((rate) => <option key={rate} value={rate}>{t("studio.player.rate", { rate })}</option>)}

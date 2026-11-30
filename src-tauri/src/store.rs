@@ -24,6 +24,8 @@ struct StoreInner {
     conn: Option<Connection>,
     db_path: PathBuf,
     bootstrap_dir: Option<PathBuf>,
+    // A late worker may still hold a pre-delete snapshot. Never allow that ID to be inserted again.
+    deleted_video_ids: BTreeSet<String>,
 }
 impl StoreInner {
     fn conn(&self) -> Result<&Connection> {
@@ -51,6 +53,7 @@ impl AppStore {
                 conn: Some(conn),
                 db_path,
                 bootstrap_dir: None,
+                deleted_video_ids: BTreeSet::new(),
             }),
         })
     }
@@ -113,10 +116,50 @@ impl AppStore {
     }
     pub fn upsert_video(&self, record: &VideoRecord) -> Result<()> {
         let inner = self.lock()?;
+        ensure!(
+            !inner.deleted_video_ids.contains(&record.id),
+            "视频已删除，拒绝写回过期分析结果：{}",
+            record.id
+        );
         let tx = inner.conn()?.unchecked_transaction()?;
-        upsert_video_conn(&tx, record)?;
+        let mut record = record.clone();
+        if let Some(current) = get_video_conn(&tx, &record.id)? {
+            // Project moves own this field. Pipeline snapshots must retain the latest assignment.
+            record.project_id = current.project_id;
+            if record.cover_path.is_empty() {
+                record.cover_path = current.cover_path;
+            }
+        }
+        upsert_video_conn(&tx, &record)?;
         tx.commit()?;
         Ok(())
+    }
+    /// Metadata probes may finish after dispatch; patch just the probed value on the same source.
+    pub fn patch_video_metadata_if_current(
+        &self,
+        id: &str,
+        expected_file_path: &str,
+        meta: &VideoMeta,
+    ) -> Result<bool> {
+        let inner = self.lock()?;
+        Ok(inner.conn()?.execute(
+            "UPDATE videos SET record_json=json_set(record_json,'$.meta',json(?3)) WHERE id=?1 AND file_path=?2",
+            params![id, expected_file_path, serde_json::to_string(meta)?],
+        )? == 1)
+    }
+    /// Cover workers only own the cover fields, never a cached copy of pipeline state.
+    pub fn patch_video_cover_if_current(
+        &self,
+        video_id: &str,
+        expected_file_path: &str,
+        expected_output_dir: &str,
+        cover_path: &str,
+    ) -> Result<bool> {
+        let inner = self.lock()?;
+        Ok(inner.conn()?.execute(
+            "UPDATE videos SET cover_path=?4,record_json=json_set(record_json,'$.coverPath',?4) WHERE id=?1 AND file_path=?2 AND json_extract(record_json,'$.outputDir')=?3",
+            params![video_id, expected_file_path, expected_output_dir, cover_path],
+        )? == 1)
     }
     pub fn get_video(&self, id: &str) -> Result<Option<VideoRecord>> {
         let inner = self.lock()?;
@@ -153,15 +196,26 @@ impl AppStore {
         filter_videos_conn(inner.conn()?, filter)
     }
     pub fn delete_video(&self, id: &str, delete_artifacts: bool) -> Result<()> {
-        let inner = self.lock()?;
-        let conn = inner.conn()?;
-        let rec = get_video_conn(conn, id)?;
         if delete_artifacts {
-            if let Some(r) = &rec {
-                storage::remove_video_artifacts(inner.data_dir(), r, &all_videos(conn)?)?;
+            let (root, record, others) = {
+                let inner = self.lock()?;
+                let conn = inner.conn()?;
+                (
+                    inner.data_dir().to_path_buf(),
+                    get_video_conn(conn, id)?,
+                    all_videos(conn)?,
+                )
+            };
+            // Slow filesystem cleanup must not hold the connection lock used by other videos.
+            if let Some(record) = record {
+                storage::remove_video_artifacts(&root, &record, &others)?;
             }
         }
-        conn.execute("DELETE FROM videos WHERE id=?1", [id])?;
+        let mut inner = self.lock()?;
+        inner
+            .conn()?
+            .execute("DELETE FROM videos WHERE id=?1", [id])?;
+        inner.deleted_video_ids.insert(id.into());
         Ok(())
     }
     pub fn move_videos_to_project(&self, ids: &[String], project_id: &str) -> Result<()> {
@@ -174,8 +228,8 @@ impl AppStore {
             r.updated_at = now();
             upsert_video_conn(&tx, &r)?;
             tx.execute(
-                "UPDATE task_queue SET project_id=?1 WHERE video_id=?2",
-                params![project_id, id],
+                "UPDATE task_queue SET project_id=?1,updated_at=?3 WHERE video_id=?2",
+                params![project_id, id, now()],
             )?;
         }
         tx.commit()?;
@@ -326,8 +380,8 @@ impl AppStore {
             upsert_video_conn(&tx, &r)?;
         }
         tx.execute(
-            "UPDATE task_queue SET project_id=?1 WHERE project_id=?2",
-            params![target, id],
+            "UPDATE task_queue SET project_id=?1,updated_at=?3 WHERE project_id=?2",
+            params![target, id, now()],
         )?;
         tx.execute("DELETE FROM projects WHERE id=?1", [id])?;
         tx.commit()?;
@@ -769,6 +823,9 @@ impl AppStore {
                 position,
                 retry_count: 0,
                 error_message: None,
+                last_status_note: None,
+                error_category: None,
+                error_id: None,
                 created_at: ts.clone(),
                 updated_at: ts,
             };
@@ -784,7 +841,43 @@ impl AppStore {
         queue_tasks_conn(inner.conn()?)
     }
     pub fn get_queue_task(&self, id: &str) -> Result<Option<QueueTask>> {
-        Ok(self.list_queue_tasks()?.into_iter().find(|t| t.id == id))
+        let inner = self.lock()?;
+        queue_task_conn(inner.conn()?, id)
+    }
+    /// One indexed row, with no queue scan or read/modify/write race against task control.
+    pub fn update_task_progress(
+        &self,
+        id: &str,
+        stage: &str,
+        progress: f64,
+        status_note: Option<&str>,
+    ) -> Result<bool> {
+        ensure!(
+            progress.is_finite() && (0.0..=1.0).contains(&progress),
+            "队列进度无效"
+        );
+        let inner = self.lock()?;
+        Ok(inner.conn()?.execute(
+            "UPDATE task_queue SET current_stage=?2,progress=?3,last_status_note=?4,updated_at=?5 WHERE id=?1 AND status='running'",
+            params![id, stage, progress, status_note, now()],
+        )? == 1)
+    }
+    pub(crate) fn cancel_tasks_for_videos(
+        &self,
+        video_ids: &[String],
+        include_running: bool,
+    ) -> Result<usize> {
+        let inner = self.lock()?;
+        let tx = inner.conn()?.unchecked_transaction()?;
+        let mut changed = 0;
+        for id in video_ids {
+            changed += tx.execute(
+                "UPDATE task_queue SET status='cancelled',last_status_note=NULL,error_category='cancelled',updated_at=?2 WHERE video_id=?1 AND (status IN ('queued','paused','failed') OR (?3 AND status='running'))",
+                params![id, now(), include_running],
+            )?;
+        }
+        tx.commit()?;
+        Ok(changed)
     }
     pub fn update_queue_task(&self, task: &QueueTask) -> Result<()> {
         validate_task(task)?;
@@ -843,10 +936,7 @@ impl AppStore {
         );
         let inner = self.lock()?;
         let conn = inner.conn()?;
-        let mut t = queue_tasks_conn(conn)?
-            .into_iter()
-            .find(|t| t.id == id)
-            .context("队列任务不存在")?;
+        let mut t = queue_task_conn(conn, id)?.context("队列任务不存在")?;
         t.status = status.into();
         t.updated_at = now();
         if status == "completed" {
@@ -858,10 +948,7 @@ impl AppStore {
     pub fn retry_queue_task(&self, id: &str) -> Result<QueueTask> {
         let inner = self.lock()?;
         let conn = inner.conn()?;
-        let mut t = queue_tasks_conn(conn)?
-            .into_iter()
-            .find(|t| t.id == id)
-            .context("队列任务不存在")?;
+        let mut t = queue_task_conn(conn, id)?.context("队列任务不存在")?;
         ensure!(
             matches!(t.status.as_str(), "failed" | "paused" | "cancelled"),
             "该任务无需重试"
@@ -879,6 +966,9 @@ impl AppStore {
         t.retry_count = t.retry_count.checked_add(1).context("重试次数超出范围")?;
         t.status = "queued".into();
         t.error_message = None;
+        t.last_status_note = None;
+        t.error_category = None;
+        t.error_id = None;
         t.updated_at = now();
         write_queue_task(conn, &t, false)?;
         Ok(t)
@@ -1013,6 +1103,9 @@ fn open_connection(path: &Path) -> Result<Connection> {
     ] {
         add_column(&tx, "videos", column, ddl)?;
     }
+    for column in ["last_status_note", "error_category", "error_id"] {
+        add_column(&tx, "task_queue", column, "TEXT")?;
+    }
     add_column(
         &tx,
         "providers",
@@ -1027,6 +1120,7 @@ fn open_connection(path: &Path) -> Result<Connection> {
         CREATE INDEX IF NOT EXISTS idx_videos_updated ON videos(updated_at DESC);
         CREATE INDEX IF NOT EXISTS idx_video_tags_tag ON video_tags(tag);
         CREATE INDEX IF NOT EXISTS idx_queue_pos ON task_queue(position ASC);
+        CREATE INDEX IF NOT EXISTS idx_queue_video ON task_queue(video_id);
         CREATE INDEX IF NOT EXISTS idx_chats_video ON video_chats(video_id,created_at ASC);
     "#,
     )?;
@@ -1434,25 +1528,41 @@ fn presets_conn(conn: &Connection) -> Result<Vec<PromptPreset>> {
 fn preset_exists(conn: &Connection, id: &str) -> Result<bool> {
     Ok(presets_conn(conn)?.iter().any(|p| p.id == id))
 }
+const QUEUE_COLUMNS: &str = "id,video_id,project_id,task_kind,status,current_stage,progress,position,retry_count,error_message,created_at,updated_at,last_status_note,error_category,error_id";
+fn queue_task_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<QueueTask> {
+    Ok(QueueTask {
+        id: r.get(0)?,
+        video_id: r.get(1)?,
+        project_id: r.get(2)?,
+        task_kind: r.get(3)?,
+        status: r.get(4)?,
+        current_stage: r.get(5)?,
+        progress: r.get(6)?,
+        position: r.get(7)?,
+        retry_count: r.get(8)?,
+        error_message: r.get(9)?,
+        created_at: r.get(10)?,
+        updated_at: r.get(11)?,
+        last_status_note: r.get(12)?,
+        error_category: r.get(13)?,
+        error_id: r.get(14)?,
+    })
+}
+fn queue_task_conn(conn: &Connection, id: &str) -> Result<Option<QueueTask>> {
+    Ok(conn
+        .query_row(
+            &format!("SELECT {QUEUE_COLUMNS} FROM task_queue WHERE id=?1"),
+            [id],
+            queue_task_row,
+        )
+        .optional()?)
+}
 fn queue_tasks_conn(conn: &Connection) -> Result<Vec<QueueTask>> {
-    let mut stmt = conn.prepare("SELECT id,video_id,project_id,task_kind,status,current_stage,progress,position,retry_count,error_message,created_at,updated_at FROM task_queue ORDER BY position,created_at,id")?;
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {QUEUE_COLUMNS} FROM task_queue ORDER BY position,created_at,id"
+    ))?;
     let tasks = stmt
-        .query_map([], |r| {
-            Ok(QueueTask {
-                id: r.get(0)?,
-                video_id: r.get(1)?,
-                project_id: r.get(2)?,
-                task_kind: r.get(3)?,
-                status: r.get(4)?,
-                current_stage: r.get(5)?,
-                progress: r.get(6)?,
-                position: r.get(7)?,
-                retry_count: r.get(8)?,
-                error_message: r.get(9)?,
-                created_at: r.get(10)?,
-                updated_at: r.get(11)?,
-            })
-        })?
+        .query_map([], queue_task_row)?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(tasks)
 }
@@ -1499,9 +1609,9 @@ fn validate_task(t: &QueueTask) -> Result<()> {
 fn write_queue_task(conn: &Connection, t: &QueueTask, insert: bool) -> Result<()> {
     validate_task(t)?;
     if insert {
-        conn.execute("INSERT INTO task_queue(id,video_id,project_id,task_kind,status,current_stage,progress,position,retry_count,error_message,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",params![t.id,t.video_id,t.project_id,t.task_kind,t.status,t.current_stage,t.progress,t.position,t.retry_count,t.error_message,t.created_at,t.updated_at])?;
+        conn.execute("INSERT INTO task_queue(id,video_id,project_id,task_kind,status,current_stage,progress,position,retry_count,error_message,created_at,updated_at,last_status_note,error_category,error_id) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",params![t.id,t.video_id,t.project_id,t.task_kind,t.status,t.current_stage,t.progress,t.position,t.retry_count,t.error_message,t.created_at,t.updated_at,t.last_status_note,t.error_category,t.error_id])?;
     } else {
-        let n = conn.execute("UPDATE task_queue SET status=?1,current_stage=?2,progress=?3,position=?4,retry_count=?5,error_message=?6,updated_at=?7 WHERE id=?8 AND video_id=?9",params![t.status,t.current_stage,t.progress,t.position,t.retry_count,t.error_message,t.updated_at,t.id,t.video_id])?;
+        let n = conn.execute("UPDATE task_queue SET status=?1,current_stage=?2,progress=?3,position=?4,retry_count=?5,error_message=?6,updated_at=?7,last_status_note=?10,error_category=?11,error_id=?12 WHERE id=?8 AND video_id=?9",params![t.status,t.current_stage,t.progress,t.position,t.retry_count,t.error_message,t.updated_at,t.id,t.video_id,t.last_status_note,t.error_category,t.error_id])?;
         ensure!(n == 1, "队列任务不存在或视频不匹配");
     }
     Ok(())

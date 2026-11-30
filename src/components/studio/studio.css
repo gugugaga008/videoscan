@@ -102,6 +102,18 @@
 .video-studio .sw-video-stage { border-radius: 14px; overflow: hidden; background: #05070c; border: 1px solid var(--border); margin-bottom: var(--sw-gap); }
 .video-studio .sw-video-wrap { position: relative; aspect-ratio: 16/9; background: #000; }
 .video-studio .sw-video-wrap video { width: 100%; height: 100%; display: block; object-fit: contain; }
+.video-studio .sw-compat-panel { display: flex; flex-direction: column; gap: 9px; padding: 14px 16px; background: var(--bg-card); border-bottom: 1px solid var(--border); }
+.video-studio .sw-compat-panel strong { color: var(--amber); font-size: 12.5px; }
+.video-studio .sw-compat-panel p { color: var(--text-muted); font-size: 12px; overflow-wrap: anywhere; }
+.video-studio .sw-compat-panel p.sw-error { color: var(--rose); padding: 0; }
+.video-studio .sw-compat-progress { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; color: var(--text-muted); font-size: 11px; }
+.video-studio .sw-compat-progress progress { flex: 1; min-width: 100px; height: 7px; accent-color: var(--accent); }
+.video-studio .sw-frame-fallback { position: relative; display: flex; align-items: center; justify-content: center; width: 100%; height: 100%; background: var(--bg-input); overflow: hidden; }
+.video-studio .sw-frame-fallback img { display: block; width: 100%; height: 100%; object-fit: contain; }
+.video-studio .sw-frame-empty { display: flex; flex-direction: column; align-items: center; gap: 10px; max-width: 420px; padding: 48px 20px 20px; text-align: center; color: var(--text-muted); font-size: 12px; }
+.video-studio .sw-frame-empty > svg { color: var(--text-dim); }
+.video-studio .sw-frame-caption { position: absolute; bottom: 12px; left: 12px; padding: 4px 8px; border-radius: 6px; background: rgb(0 0 0 / 75%); color: #f8fafc; font-size: 11px; }
+.video-studio .sw-frame-hint { padding: 8px 14px; background: var(--bg-card); color: var(--text-muted); font-size: 11px; border-top: 1px solid var(--border); }
 .video-studio .sw-player-hud { position: absolute; top: 10px; left: 10px; right: 10px; display: flex; justify-content: space-between; gap: 10px; pointer-events: none; }
 .video-studio .sw-player-hud span { background: rgb(0 0 0 / 65%); color: #f8fafc; padding: 4px 9px; border: 1px solid rgb(255 255 255 / 12%); border-radius: 7px; font: 10.5px "Cascadia Code", Consolas, monospace; backdrop-filter: blur(6px); white-space: nowrap; }
 .video-studio .sw-player-hud .sw-hud-story { font-family: inherit; overflow: hidden; text-overflow: ellipsis; }

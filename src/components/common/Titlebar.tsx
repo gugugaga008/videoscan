@@ -4,6 +4,7 @@ import { CircleHelp, Maximize, Minimize, Minus, Moon, Search, Sun, Monitor, X } 
 import { api } from "../../api";
 import { useI18n } from "../../i18n";
 import type { AppearanceSettings } from "../../types";
+import { VersionBadge } from "./VersionBadge";
 import { BrandLogo } from "./BrandLogo";
 import { errorText } from "./UI";
 
@@ -34,7 +35,7 @@ export function Titlebar({ breadcrumb, running, appearance, onSearch, onQueue, o
   const ThemeIcon = theme === "system" ? Monitor : theme === "light" ? Sun : Moon;
   return <header className="titlebar" data-tauri-drag-region onDoubleClick={e => { if (!(e.target as HTMLElement).closest("button, input")) control("maximize"); }}>
     <div className="titlebar-left" data-tauri-drag-region>
-      <div className="brand-lockup" data-tauri-drag-region><BrandLogo/><span data-tauri-drag-region>{t("app.name")}</span><span className="version-pill" data-tauri-drag-region>{t("app.version")}</span></div>
+      <div className="brand-lockup" data-tauri-drag-region><BrandLogo/><span data-tauri-drag-region>{t("app.name")}</span><VersionBadge/></div>
       <div className="breadcrumb" data-tauri-drag-region>{breadcrumb.map((item, index) => <span key={`${index}-${item}`} data-tauri-drag-region>{index > 0 && <span className="breadcrumb-separator">/</span>}{index === breadcrumb.length - 1 ? <strong>{item}</strong> : item}</span>)}</div>
     </div>
     <div className="titlebar-center"><button className="spotlight-trigger" onClick={onSearch} title={t("title.searchHint")}><span className="spotlight-trigger-left"><Search size={14}/><span>{t("title.search")}</span></span><kbd className="kbd">Ctrl + K</kbd></button></div>

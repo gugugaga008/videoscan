@@ -5,6 +5,7 @@ import { open, save } from "@tauri-apps/plugin-dialog";
 import { openPath } from "@tauri-apps/plugin-opener";
 import { translate as t } from "./i18n";
 import type {
+  BatchDeleteResult, PlaybackInfo, CoverUpdate, PreviewProxyProgress,
   AppSettings, ChatMessage, CleanupResult, ConnectionTestResult, DetailSegment,
   ExportedClip, FfmpegInstallProgress, FfmpegMirror, GlobalSearchResult, ImportResult,
   MatchMode, MirrorProbeResult, ModelEndpoint, PipelineProgressEvent, ProjectInput,
@@ -14,6 +15,7 @@ import type {
 } from "./types";
 
 export const api = {
+  getAppVersion: () => invoke<string>("get_app_version"),
   getToolStatus: () => invoke<ToolStatus>("get_tool_status"),
   getSettings: () => invoke<AppSettings>("get_settings"),
   saveSettings: (settings: AppSettings) => invoke<AppSettings>("save_settings", { settings }),
@@ -50,6 +52,10 @@ export const api = {
   updateVideoSummary: (videoId: string, title: string, enrichedSummary: string) =>
     invoke<VideoRecord>("update_video_summary", { videoId, title, enrichedSummary }),
   deleteVideo: (videoId: string, deleteArtifacts = false) => invoke<void>("delete_video", { videoId, deleteArtifacts }),
+  deleteVideos: (videoIds: string[], deleteArtifacts = false, forceCancelRunning = false) => invoke<BatchDeleteResult>("delete_videos", {videoIds,deleteArtifacts,forceCancelRunning}),
+  backfillMissingCovers: () => invoke<number>("backfill_missing_covers"),
+  getVideoPlaybackInfo: (videoId:string) => invoke<PlaybackInfo>("get_video_playback_info",{videoId}),
+  ensurePreviewProxy: (videoId:string) => invoke<PlaybackInfo>("ensure_preview_proxy",{videoId}),
   globalSearch: (query: string, scope: SearchScope = "all") => invoke<GlobalSearchResult>("global_search", { query, scope }),
 
   listTagsSummary: (projectId?: string | null, folder?: string | null) =>
@@ -84,6 +90,8 @@ export const api = {
 
   testModelConnection: (endpoint: ModelEndpoint) => invoke<string>("test_model_connection", { endpoint }),
 
+  onCoversUpdated: (callback:(updates:CoverUpdate[])=>void):Promise<UnlistenFn> => listen<CoverUpdate[]>("covers-updated",event=>callback(event.payload)),
+  onProxyProgress: (callback:(progress:PreviewProxyProgress)=>void):Promise<UnlistenFn> => listen<PreviewProxyProgress>("preview-proxy-progress",event=>callback(event.payload)),
   onProgress: (callback: (event: PipelineProgressEvent) => void): Promise<UnlistenFn> =>
     listen<PipelineProgressEvent>("pipeline-progress", event => callback(event.payload)),
   onQueueUpdated: (callback: (snapshot: QueueSnapshot) => void): Promise<UnlistenFn> =>

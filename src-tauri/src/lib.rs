@@ -1,8 +1,10 @@
 pub mod ask_video;
 pub mod bitmap_font;
 pub mod clip_exporter;
+pub mod cover_worker;
 pub mod ffmpeg_installer;
 pub mod frame_picker;
+pub mod media_server;
 pub mod models;
 pub mod pipeline;
 pub mod queue_manager;
@@ -13,7 +15,10 @@ pub mod vision_client;
 #[cfg(not(test))]
 mod desktop {
     use crate::{
-        ask_video, clip_exporter, ffmpeg_installer, frame_picker,
+        ask_video, clip_exporter,
+        cover_worker::CoverWorker,
+        ffmpeg_installer, frame_picker,
+        media_server::{MediaServer, PlaybackInfo},
         models::*,
         queue_manager::QueueManager,
         store::{render_markdown_report, AppStore},
@@ -30,10 +35,12 @@ mod desktop {
     pub struct AppState {
         pub store: Arc<AppStore>,
         pub queue: Arc<QueueManager>,
+        pub covers: Arc<CoverWorker>,
+        pub media: Arc<MediaServer>,
     }
     type Cmd<T> = std::result::Result<T, String>;
     fn error(e: impl std::fmt::Display) -> String {
-        e.to_string()
+        format!("{e:#}")
     }
     fn video(store: &AppStore, id: &str) -> Result<VideoRecord> {
         store
@@ -46,7 +53,7 @@ mod desktop {
         Ok(record)
     }
     fn idle(state: &AppState) -> Cmd<()> {
-        if state.queue.has_active() {
+        if state.queue.has_active() || state.covers.has_active() || state.media.has_active() {
             Err("请先暂停或完成运行中的任务".into())
         } else {
             Ok(())
@@ -59,6 +66,41 @@ mod desktop {
             &state.store.load_settings(),
             &state.store.data_dir(),
         ))
+    }
+    #[tauri::command]
+    fn get_app_version() -> Cmd<String> {
+        Ok(env!("CARGO_PKG_VERSION").into())
+    }
+
+    #[tauri::command]
+    async fn backfill_missing_covers(state: State<'_, AppState>) -> Cmd<usize> {
+        let covers = state.covers.clone();
+        tauri::async_runtime::spawn_blocking(move || covers.backfill_missing_covers())
+            .await
+            .map_err(error)?
+            .map_err(error)
+    }
+    #[tauri::command]
+    async fn get_video_playback_info(
+        state: State<'_, AppState>,
+        video_id: String,
+    ) -> Cmd<PlaybackInfo> {
+        let media = state.media.clone();
+        tauri::async_runtime::spawn_blocking(move || media.get_video_playback_info(&video_id))
+            .await
+            .map_err(error)?
+            .map_err(error)
+    }
+    #[tauri::command]
+    async fn ensure_preview_proxy(
+        state: State<'_, AppState>,
+        video_id: String,
+    ) -> Cmd<PlaybackInfo> {
+        let media = state.media.clone();
+        tauri::async_runtime::spawn_blocking(move || media.ensure_preview_proxy(&video_id))
+            .await
+            .map_err(error)?
+            .map_err(error)
     }
     #[tauri::command]
     fn get_settings(state: State<AppState>) -> Cmd<AppSettings> {
@@ -210,7 +252,6 @@ mod desktop {
         project_id: String,
         move_videos_to: Option<String>,
     ) -> Cmd<()> {
-        idle(&state)?;
         state
             .store
             .delete_project(&project_id, move_videos_to.as_deref())
@@ -227,14 +268,27 @@ mod desktop {
         if let Some((probe, _)) =
             ffmpeg_installer::discover(&settings.ffprobe_path, &store.data_dir(), "ffprobe")
         {
-            for record in &mut result.imported {
-                record.meta = frame_picker::probe_video(
-                    Path::new(&record.file_path),
-                    &probe.to_string_lossy(),
-                )
-                .ok();
-                store.upsert_video(record)?;
-            }
+            use rayon::prelude::*;
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build()?;
+            pool.install(|| {
+                result
+                    .imported
+                    .par_iter_mut()
+                    .try_for_each(|record| -> Result<()> {
+                        if let Ok(meta) = frame_picker::probe_video(
+                            Path::new(&record.file_path),
+                            &probe.to_string_lossy(),
+                        ) {
+                            store.patch_video_metadata_if_current(
+                                &record.id,
+                                &record.file_path,
+                                &meta,
+                            )?;
+                            record.meta = Some(meta);
+                        }
+                        Ok(())
+                    })
+            })?;
         }
         Ok(result)
     }
@@ -246,12 +300,21 @@ mod desktop {
         recursive: bool,
     ) -> Cmd<ImportResult> {
         let store = state.store.clone();
-        tauri::async_runtime::spawn_blocking(move || {
+        let result = tauri::async_runtime::spawn_blocking(move || {
             import_with_metadata(&store, &paths, &project_id, recursive)
         })
         .await
         .map_err(error)?
-        .map_err(error)
+        .map_err(error)?;
+        state.covers.enqueue(
+            &result
+                .imported
+                .iter()
+                .chain(&result.relocated)
+                .map(|v| v.id.clone())
+                .collect::<Vec<_>>(),
+        );
+        Ok(result)
     }
     #[tauri::command]
     async fn sync_project_folders(
@@ -259,7 +322,7 @@ mod desktop {
         project_id: String,
     ) -> Cmd<ImportResult> {
         let store = state.store.clone();
-        tauri::async_runtime::spawn_blocking(move || {
+        let result = tauri::async_runtime::spawn_blocking(move || {
             let p = store
                 .get_project(&project_id)?
                 .ok_or_else(|| anyhow!("项目不存在"))?;
@@ -267,7 +330,16 @@ mod desktop {
         })
         .await
         .map_err(error)?
-        .map_err(error)
+        .map_err(error)?;
+        state.covers.enqueue(
+            &result
+                .imported
+                .iter()
+                .chain(&result.relocated)
+                .map(|v| v.id.clone())
+                .collect::<Vec<_>>(),
+        );
+        Ok(result)
     }
     #[tauri::command]
     fn list_videos(state: State<AppState>, filter: VideoListFilter) -> Cmd<Vec<VideoRecord>> {
@@ -283,7 +355,6 @@ mod desktop {
         video_ids: Vec<String>,
         project_id: String,
     ) -> Cmd<()> {
-        idle(&state)?;
         state
             .store
             .move_videos_to_project(&video_ids, &project_id)
@@ -329,12 +400,34 @@ mod desktop {
         update(&state.store, r)
     }
     #[tauri::command]
-    fn delete_video(state: State<AppState>, video_id: String, delete_artifacts: bool) -> Cmd<()> {
-        idle(&state)?;
-        state
-            .store
-            .delete_video(&video_id, delete_artifacts)
-            .map_err(error)
+    async fn delete_videos(
+        state: State<'_, AppState>,
+        video_ids: Vec<String>,
+        delete_artifacts: bool,
+        force_cancel_running: bool,
+    ) -> Cmd<BatchDeleteResult> {
+        Ok(state
+            .queue
+            .delete_videos(&video_ids, delete_artifacts, force_cancel_running)
+            .await)
+    }
+    #[tauri::command]
+    async fn delete_video(
+        state: State<'_, AppState>,
+        video_id: String,
+        delete_artifacts: bool,
+    ) -> Cmd<()> {
+        let result = state
+            .queue
+            .delete_videos(&[video_id], delete_artifacts, false)
+            .await;
+        if !result.skipped_running.is_empty() {
+            return Err("该视频正在分析中，请先停止任务或使用强制停止后删除".into());
+        }
+        if let Some((_, reason)) = result.failed.first() {
+            return Err(reason.clone());
+        }
+        Ok(())
     }
     #[tauri::command]
     fn global_search(
@@ -642,9 +735,22 @@ mod desktop {
                     });
                 let store = Arc::new(AppStore::from_bootstrap(&root)?);
                 let queue = QueueManager::new(store.clone())?;
+                let media = tauri::async_runtime::block_on(MediaServer::start(
+                    store.clone(),
+                    Some(app.handle().clone()),
+                ))?;
+                let covers = CoverWorker::start(store.clone(), Some(app.handle().clone()));
+                let initial_covers = covers.clone();
+                tauri::async_runtime::spawn_blocking(move || {
+                    if let Err(error) = initial_covers.backfill_missing_covers() {
+                        eprintln!("启动封面补全失败: {error:#}");
+                    }
+                });
                 app.manage(AppState {
                     store,
                     queue: queue.clone(),
+                    covers,
+                    media,
                 });
                 use tauri::{
                     menu::{Menu, MenuItem},
@@ -654,7 +760,7 @@ mod desktop {
                 let quit = MenuItem::with_id(app, "quit", "退出 VideoScan", true, None::<&str>)?;
                 let menu = Menu::with_items(app, &[&show, &quit])?;
                 let mut tray = TrayIconBuilder::new()
-                    .tooltip("VideoScan v1.0")
+                    .tooltip(format!("VideoScan v{}", env!("CARGO_PKG_VERSION")))
                     .menu(&menu)
                     .show_menu_on_left_click(false)
                     .on_menu_event(|app, event| match event.id.as_ref() {
@@ -706,6 +812,10 @@ mod desktop {
             })
             .invoke_handler(tauri::generate_handler![
                 get_tool_status,
+                get_app_version,
+                backfill_missing_covers,
+                get_video_playback_info,
+                ensure_preview_proxy,
                 get_settings,
                 save_settings,
                 get_ffmpeg_mirrors,
@@ -733,6 +843,7 @@ mod desktop {
                 set_video_cover,
                 update_video_summary,
                 delete_video,
+                delete_videos,
                 global_search,
                 list_tags_summary,
                 filter_videos_by_tags,

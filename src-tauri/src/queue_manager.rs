@@ -1,6 +1,6 @@
 //! Persisted, stage-aware queue. Local extraction and API requests use independent limits.
 use crate::{
-    models::{PipelineProgressEvent, QueueSnapshot, QueueTask},
+    models::{BatchDeleteResult, PipelineProgressEvent, QueueSnapshot, QueueTask},
     pipeline,
     store::AppStore,
 };
@@ -11,15 +11,55 @@ use std::{
         atomic::{AtomicUsize, Ordering},
         Arc, Mutex,
     },
+    time::{Duration, Instant},
 };
 use tauri::{AppHandle, Emitter};
 use tokio::sync::{Notify, Semaphore};
 use tokio_util::sync::CancellationToken;
 
+struct ActiveTask {
+    video_id: String,
+    token: CancellationToken,
+    // Cancellation requests and completed execution are different signals.
+    exited: CancellationToken,
+}
+
+#[derive(Default)]
+struct TaskProgress {
+    stage: String,
+    progress: f64,
+    persisted_stage: String,
+    persisted_progress: f64,
+    last_persisted_at: Option<Instant>,
+}
+
+struct DeletionReservations<'a> {
+    manager: &'a QueueManager,
+    ids: Vec<String>,
+}
+impl DeletionReservations<'_> {
+    fn release(&mut self, id: &str) {
+        self.manager.deleting.lock().unwrap().remove(id);
+        self.ids.retain(|reserved| reserved != id);
+    }
+}
+impl Drop for DeletionReservations<'_> {
+    fn drop(&mut self) {
+        let mut deleting = self.manager.deleting.lock().unwrap();
+        for id in &self.ids {
+            deleting.remove(id);
+        }
+        drop(deleting);
+        self.manager.notify.notify_one();
+    }
+}
+
 pub struct QueueManager {
     pub store: Arc<AppStore>,
-    active: Mutex<HashMap<String, CancellationToken>>,
+    active: Mutex<HashMap<String, ActiveTask>>,
+    deleting: Mutex<HashSet<String>>,
     transitions: Mutex<()>,
+    diagnostic_reporter: Mutex<Option<crate::runtime::DiagnosticReporter>>,
     extract_slots: Arc<Semaphore>,
     vlm_slots: Arc<Semaphore>,
     extract_active: Arc<AtomicUsize>,
@@ -36,7 +76,9 @@ impl QueueManager {
         Ok(Arc::new(Self {
             store,
             active: Mutex::new(HashMap::new()),
+            deleting: Mutex::new(HashSet::new()),
             transitions: Mutex::new(()),
+            diagnostic_reporter: Mutex::new(None),
             extract_slots: Arc::new(Semaphore::new(cfg.max_extract_workers.clamp(1, 6))),
             vlm_slots: Arc::new(Semaphore::new(cfg.max_vlm_workers.clamp(1, 10))),
             extract_active: Arc::new(AtomicUsize::new(0)),
@@ -102,6 +144,136 @@ impl QueueManager {
             || self.extract_active.load(Ordering::SeqCst) > 0
             || self.vlm_active.load(Ordering::SeqCst) > 0
     }
+    pub fn is_video_running(&self, video_id: &str) -> bool {
+        self.active
+            .lock()
+            .unwrap()
+            .values()
+            .any(|active| active.video_id == video_id)
+    }
+    /// Cancels only tasks whose video has no live worker. Running tasks require explicit force.
+    pub fn cancel_tasks_for_videos(&self, video_ids: &[String]) -> Result<usize> {
+        let transition = self.transitions.lock().unwrap();
+        let active_videos: HashSet<_> = self
+            .active
+            .lock()
+            .unwrap()
+            .values()
+            .map(|active| active.video_id.clone())
+            .collect();
+        let inactive: Vec<_> = video_ids
+            .iter()
+            .filter(|id| !active_videos.contains(*id))
+            .cloned()
+            .collect();
+        let changed = self.store.cancel_tasks_for_videos(&inactive, false)?;
+        drop(transition);
+        self.wake();
+        Ok(changed)
+    }
+    /// Each target is reserved against dispatch/resume before cancelling anything. Waiting and
+    /// artifact cleanup hold no queue-wide lock; unrelated videos continue normally.
+    pub async fn delete_videos(
+        &self,
+        ids: &[String],
+        delete_artifacts: bool,
+        force_cancel_running: bool,
+    ) -> BatchDeleteResult {
+        let mut result = BatchDeleteResult {
+            deleted_ids: Vec::new(),
+            skipped_running: Vec::new(),
+            failed: Vec::new(),
+        };
+        let mut reservations = DeletionReservations {
+            manager: self,
+            ids: Vec::new(),
+        };
+        let mut pending = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        {
+            let _transition = self.transitions.lock().unwrap();
+            let mut seen = HashSet::new();
+            for id in ids.iter().filter(|id| seen.insert((*id).clone())) {
+                if self.deleting.lock().unwrap().contains(id) {
+                    result
+                        .failed
+                        .push((id.clone(), "该视频正在删除，请稍后重试".into()));
+                    continue;
+                }
+                let workers: Vec<_> = self
+                    .active
+                    .lock()
+                    .unwrap()
+                    .values()
+                    .filter(|active| active.video_id == *id)
+                    .map(|active| (active.token.clone(), active.exited.clone()))
+                    .collect();
+                if !workers.is_empty() && !force_cancel_running {
+                    result.skipped_running.push(id.clone());
+                    continue;
+                }
+                self.deleting.lock().unwrap().insert(id.clone());
+                reservations.ids.push(id.clone());
+                let prepared = self.store.get_video(id).and_then(|video| {
+                    if video.is_none() {
+                        bail!("视频不存在：{id}");
+                    }
+                    self.store
+                        .cancel_tasks_for_videos(std::slice::from_ref(id), force_cancel_running)
+                });
+                if let Err(error) = prepared {
+                    result.failed.push((id.clone(), format!("{error:#}")));
+                    reservations.release(id);
+                    continue;
+                }
+                for (token, _) in &workers {
+                    token.cancel();
+                }
+                pending.push((id.clone(), workers));
+            }
+        }
+        self.wake();
+        // Remove idle targets first, even if an earlier target is still stopping.
+        pending.sort_by_key(|(_, workers)| !workers.is_empty());
+        for (id, workers) in pending {
+            if !workers.is_empty()
+                && tokio::time::timeout_at(deadline, async {
+                    for (_, exited) in &workers {
+                        exited.cancelled().await;
+                    }
+                })
+                .await
+                .is_err()
+            {
+                result.failed.push((
+                    id.clone(),
+                    "停止分析任务超时（最多等待 3 秒），视频已保留，请待任务退出后重试删除".into(),
+                ));
+                reservations.release(&id);
+                continue;
+            }
+            let store = self.store.clone();
+            let deleting_id = id.clone();
+            let deleted = tokio::task::spawn_blocking(move || {
+                store.delete_video(&deleting_id, delete_artifacts)
+            })
+            .await;
+            match deleted {
+                Ok(Ok(())) => result.deleted_ids.push(id.clone()),
+                Ok(Err(error)) => result.failed.push((id.clone(), format!("{error:#}"))),
+                Err(error) => result
+                    .failed
+                    .push((id.clone(), format!("删除视频工作线程失败：{error:#}"))),
+            }
+            reservations.release(&id);
+        }
+        self.wake();
+        result
+    }
+    /// M8 may register a recorder later; no diagnostics persistence is implemented in M6.
+    pub fn set_diagnostic_reporter(&self, reporter: crate::runtime::DiagnosticReporter) {
+        *self.diagnostic_reporter.lock().unwrap() = Some(reporter);
+    }
     pub fn snapshot(&self) -> Result<QueueSnapshot> {
         let c = self.store.load_settings().concurrency;
         Ok(QueueSnapshot {
@@ -113,8 +285,11 @@ impl QueueManager {
         })
     }
     pub fn broadcast(&self) {
-        if let (Some(app), Ok(s)) = (self.app.lock().unwrap().as_ref(), self.snapshot()) {
-            let _ = app.emit("queue-updated", s);
+        let app = self.app.lock().unwrap().clone();
+        if let Some(app) = app {
+            if let Ok(snapshot) = self.snapshot() {
+                let _ = app.emit("queue-updated", snapshot);
+            }
         }
     }
     pub fn wake(&self) {
@@ -134,6 +309,12 @@ impl QueueManager {
             bail!("未知任务类型");
         }
         let transition = self.transitions.lock().unwrap();
+        if ids
+            .iter()
+            .any(|id| self.deleting.lock().unwrap().contains(id))
+        {
+            bail!("视频正在删除，不能加入分析队列");
+        }
         let mut tasks = self.store.enqueue_tasks(ids, kind)?;
         if restart {
             for task in &mut tasks {
@@ -151,9 +332,7 @@ impl QueueManager {
         let transition = self.transitions.lock().unwrap();
         let mut task = self
             .store
-            .list_queue_tasks()?
-            .into_iter()
-            .find(|t| t.id == id)
+            .get_queue_task(id)?
             .ok_or_else(|| anyhow!("任务不存在"))?;
         match action {
             "pause" | "cancel" => {
@@ -169,11 +348,14 @@ impl QueueManager {
                 // Persist intent before signalling cancellation, preventing a late success from winning.
                 task.updated_at = chrono::Utc::now().to_rfc3339();
                 self.store.update_queue_task(&task)?;
-                if let Some(token) = self.active.lock().unwrap().get(id) {
-                    token.cancel();
+                if let Some(active) = self.active.lock().unwrap().get(id) {
+                    active.token.cancel();
                 }
             }
             "resume" | "retry" => {
+                if self.deleting.lock().unwrap().contains(&task.video_id) {
+                    bail!("视频正在删除，不能恢复任务");
+                }
                 if self.active.lock().unwrap().contains_key(id) {
                     bail!("正在停止任务，请稍后恢复");
                 }
@@ -181,8 +363,14 @@ impl QueueManager {
                     bail!("仅暂停、失败或取消的任务可以续跑");
                 }
                 task.status = "queued".into();
-                task.retry_count += u32::from(action == "retry");
+                task.retry_count = task
+                    .retry_count
+                    .checked_add(u32::from(action == "retry"))
+                    .ok_or_else(|| anyhow!("重试次数超出范围"))?;
                 task.error_message = None;
+                task.last_status_note = None;
+                task.error_category = None;
+                task.error_id = None;
                 task.updated_at = chrono::Utc::now().to_rfc3339();
                 self.store.update_queue_task(&task)?;
             }
@@ -198,14 +386,20 @@ impl QueueManager {
         Ok(list)
     }
     fn dispatch(self: &Arc<Self>) -> Result<()> {
+        for (task, token) in self.claim_tasks()? {
+            let manager = self.clone();
+            tauri::async_runtime::spawn(async move {
+                manager.execute(task, token).await;
+            });
+        }
+        Ok(())
+    }
+    fn claim_tasks(&self) -> Result<Vec<(QueueTask, CancellationToken)>> {
         let transition = self.transitions.lock().unwrap();
         let tasks = self.store.list_queue_tasks()?;
         let mut active = self.active.lock().unwrap();
-        let active_videos: HashSet<_> = tasks
-            .iter()
-            .filter(|t| active.contains_key(&t.id))
-            .map(|t| t.video_id.clone())
-            .collect();
+        let active_videos: HashSet<_> = active.values().map(|task| task.video_id.clone()).collect();
+        let deleting = self.deleting.lock().unwrap().clone();
         let cfg = self.store.load_settings().concurrency;
         let capacity = cfg.max_extract_workers + cfg.max_vlm_workers;
         let mut selected = Vec::new();
@@ -213,7 +407,8 @@ impl QueueManager {
             if active.len() >= capacity {
                 break;
             }
-            if active_videos.contains(&task.video_id)
+            if deleting.contains(&task.video_id)
+                || active_videos.contains(&task.video_id)
                 || selected
                     .iter()
                     .any(|(t, _): &(QueueTask, CancellationToken)| t.video_id == task.video_id)
@@ -224,45 +419,101 @@ impl QueueManager {
             task.status = "running".into();
             task.updated_at = chrono::Utc::now().to_rfc3339();
             self.store.update_queue_task(&task)?;
-            active.insert(task.id.clone(), token.clone());
+            active.insert(
+                task.id.clone(),
+                ActiveTask {
+                    video_id: task.video_id.clone(),
+                    token: token.clone(),
+                    exited: CancellationToken::new(),
+                },
+            );
             selected.push((task, token));
         }
         drop(active);
         drop(transition);
-        for (task, token) in selected {
-            let manager = self.clone();
-            tauri::async_runtime::spawn(async move {
-                manager.execute(task, token).await;
-            });
+        Ok(selected)
+    }
+    fn emit_progress(&self, event: &PipelineProgressEvent) {
+        if let Some(app) = self.app.lock().unwrap().as_ref() {
+            let _ = app.emit("pipeline-progress", event);
         }
-        Ok(())
+    }
+    fn handle_progress(
+        &self,
+        task_id: &str,
+        state: &Mutex<TaskProgress>,
+        mut event: PipelineProgressEvent,
+    ) {
+        event.task_id = task_id.into();
+        self.emit_progress(&event);
+        // This must precede every state lock, SQL call and snapshot broadcast, including warnings.
+        if event.stream_chunk.is_some() {
+            return;
+        }
+        let mut state = state.lock().unwrap();
+        state.stage = event.stage.clone();
+        state.progress = (event.progress as f64).clamp(0.0, 1.0);
+        let urgent = matches!(event.level.as_str(), "warn" | "error");
+        let should_persist = state.persisted_stage != state.stage
+            || urgent
+            || (state
+                .last_persisted_at
+                .is_none_or(|last| last.elapsed() >= Duration::from_millis(400))
+                && (state.progress - state.persisted_progress).abs() + 1e-6 >= 0.01);
+        if !should_persist {
+            return;
+        }
+        let note = urgent.then_some(event.message.as_str());
+        let updated = self
+            .store
+            .update_task_progress(task_id, &state.stage, state.progress, note);
+        state.persisted_stage = state.stage.clone();
+        state.persisted_progress = state.progress;
+        state.last_persisted_at = Some(Instant::now());
+        drop(state);
+        match updated {
+            Ok(true) => self.broadcast(),
+            Ok(false) => {} // Paused, completed or deleted rows must never be restored.
+            Err(error) => {
+                event.level = "error".into();
+                event.message = format!("保存队列进度失败：{error:#}");
+                self.emit_progress(&event);
+            }
+        }
     }
     async fn execute(self: Arc<Self>, task: QueueTask, token: CancellationToken) {
         let id = task.id.clone();
         let video_id = task.video_id.clone();
+        let state = Arc::new(Mutex::new(TaskProgress {
+            stage: task.current_stage.clone(),
+            progress: task.progress,
+            ..Default::default()
+        }));
         let manager = self.clone();
-        let on_progress = move |mut event: PipelineProgressEvent| {
-            let transition = manager.transitions.lock().unwrap();
-            // Update persisted stage and progress only while the task is still running.
-            if let Ok(tasks) = manager.store.list_queue_tasks() {
-                if let Some(mut task) = tasks
-                    .into_iter()
-                    .find(|t| t.id == id && t.status == "running")
-                {
-                    task.current_stage = event.stage.clone();
-                    task.progress = event.progress as f64;
-                    task.updated_at = chrono::Utc::now().to_rfc3339();
-                    let _ = manager.store.update_queue_task(&task);
-                }
-            }
-            drop(transition);
-            // Queue task ID is part of the event contract.
-            event.task_id = id.clone();
-            if let Some(app) = manager.app.lock().unwrap().as_ref() {
-                let _ = app.emit("pipeline-progress", event);
-            }
-            manager.broadcast();
+        let progress_state = state.clone();
+        let on_progress = move |event: PipelineProgressEvent| {
+            manager.handle_progress(&id, &progress_state, event);
         };
+        let retry_progress = on_progress.clone();
+        let retry_video = video_id.clone();
+        let retry_reporter: crate::runtime::RetryReporter = Arc::new(move |notice| {
+            let (stage, progress) = {
+                let state = state.lock().unwrap();
+                (state.stage.clone(), state.progress as f32)
+            };
+            retry_progress(PipelineProgressEvent {
+                task_id: String::new(),
+                video_id: retry_video.clone(),
+                stage,
+                progress,
+                message: notice.message(),
+                level: "warn".into(),
+                timestamp: chrono::Utc::now().to_rfc3339(),
+                preview_frame_path: None,
+                active_segment: None,
+                stream_chunk: None,
+            });
+        });
         let mut settings = self.store.load_settings();
         // A project's bound preset is resolved per task, not merely shown as a UI badge.
         if task.project_id != "default" {
@@ -304,63 +555,634 @@ impl QueueManager {
         };
         let result = crate::runtime::scope(
             context,
-            crate::runtime::restart_scope(task.current_stage == "restart", async {
-                match task.task_kind.as_str() {
-                    "extract" => {
-                        pipeline::run_stage_extract(&self.store, &settings, &video_id, on_progress)
+            crate::runtime::retry_scope(
+                retry_reporter,
+                crate::runtime::restart_scope(task.current_stage == "restart", async {
+                    match task.task_kind.as_str() {
+                        "extract" => {
+                            pipeline::run_stage_extract(
+                                &self.store,
+                                &settings,
+                                &video_id,
+                                on_progress,
+                            )
                             .await
-                    }
-                    "overview" => {
-                        pipeline::run_stage_overview(&self.store, &settings, &video_id, on_progress)
+                        }
+                        "overview" => {
+                            pipeline::run_stage_overview(
+                                &self.store,
+                                &settings,
+                                &video_id,
+                                on_progress,
+                            )
                             .await
-                    }
-                    "detail" => {
-                        pipeline::run_stage_detail_and_enrich(
-                            &self.store,
-                            &settings,
-                            &video_id,
-                            on_progress,
-                        )
-                        .await
-                    }
-                    _ => {
-                        pipeline::run_full_pipeline(&self.store, &settings, &video_id, on_progress)
+                        }
+                        "detail" => {
+                            pipeline::run_stage_detail_and_enrich(
+                                &self.store,
+                                &settings,
+                                &video_id,
+                                on_progress,
+                            )
                             .await
+                        }
+                        _ => {
+                            pipeline::run_full_pipeline(
+                                &self.store,
+                                &settings,
+                                &video_id,
+                                on_progress,
+                            )
+                            .await
+                        }
                     }
-                }
-            }),
+                }),
+            ),
         )
         .await;
+        if let Err(error) = self.finish_execution(&task, &token, result.as_ref().err()) {
+            self.emit_progress(&PipelineProgressEvent {
+                task_id: task.id,
+                video_id,
+                stage: task.current_stage,
+                progress: task.progress as f32,
+                message: format!("保存任务结束状态失败：{error:#}"),
+                level: "error".into(),
+                timestamp: chrono::Utc::now().to_rfc3339(),
+                preview_frame_path: None,
+                active_segment: None,
+                stream_chunk: None,
+            });
+        }
+    }
+    fn finish_execution(
+        &self,
+        task: &QueueTask,
+        token: &CancellationToken,
+        error: Option<&anyhow::Error>,
+    ) -> Result<()> {
+        let raw_error = error.map(|error| format!("{error:#}"));
+        let category = if token.is_cancelled() {
+            "cancelled"
+        } else {
+            raw_error
+                .as_deref()
+                .map(error_category)
+                .unwrap_or("unknown")
+        };
+        let reporter = self.diagnostic_reporter.lock().unwrap().clone();
+        let error_id = if !token.is_cancelled() {
+            raw_error.as_ref().and_then(|raw_error| {
+                reporter
+                    .map(|reporter| {
+                        let stage = self
+                            .store
+                            .get_queue_task(&task.id)
+                            .ok()
+                            .flatten()
+                            .map(|task| task.current_stage)
+                            .unwrap_or_else(|| task.current_stage.clone());
+                        reporter(crate::runtime::TaskFailureNotice {
+                            task_id: task.id.clone(),
+                            video_id: task.video_id.clone(),
+                            stage,
+                            error_category: category.into(),
+                            raw_error: raw_error.clone(),
+                        })
+                    })
+                    .flatten()
+            })
+        } else {
+            None
+        };
         let transition = self.transitions.lock().unwrap();
-        if let Ok(tasks) = self.store.list_queue_tasks() {
-            if let Some(mut current) = tasks.into_iter().find(|t| t.id == task.id) {
+        let saved = (|| -> Result<()> {
+            if let Some(mut current) = self.store.get_queue_task(&task.id)? {
                 if current.status == "running" {
-                    current.status = if result.is_ok() {
-                        "completed"
-                    } else if token.is_cancelled() {
+                    current.status = if token.is_cancelled() {
                         "cancelled"
-                    } else {
+                    } else if error.is_some() {
                         "failed"
+                    } else {
+                        "completed"
                     }
                     .into();
-                    current.error_message = result.err().map(|e| e.to_string());
+                    current.error_message = raw_error.clone();
+                    current.error_category = if error.is_some() || token.is_cancelled() {
+                        Some(category.into())
+                    } else {
+                        None
+                    };
+                    current.error_id = error_id;
                     if current.status == "completed" {
                         current.progress = 1.0;
                     }
-                    current.updated_at = chrono::Utc::now().to_rfc3339();
-                    let _ = self.store.update_queue_task(&current);
+                } else if !matches!(current.status.as_str(), "paused" | "cancelled") {
+                    return Ok(());
                 }
+                current.last_status_note = None;
+                if token.is_cancelled() && error.is_some() {
+                    current.error_message = raw_error;
+                    current.error_category = Some("cancelled".into());
+                }
+                self.store.update_queue_task(&current)?;
             }
-        }
-        self.active.lock().unwrap().remove(&task.id);
+            Ok(())
+        })();
+        let active = self.active.lock().unwrap().remove(&task.id);
         drop(transition);
+        // Signal only after the final write, so a forced delete cannot race a stale completion.
+        if let Some(active) = active {
+            active.exited.cancel();
+        }
         self.wake();
+        saved
+    }
+}
+
+fn error_category(raw: &str) -> &'static str {
+    let raw = raw.to_lowercase();
+    if [
+        "api key",
+        "base url",
+        "http 401",
+        "http 403",
+        "http 404",
+        "模型名称",
+        "模型不在",
+        "供应商不存在",
+        "供应商已禁用",
+        "选择模型",
+        "header",
+    ]
+    .iter()
+    .any(|term| raw.contains(term))
+    {
+        "config"
+    } else if ["ffmpeg", "ffprobe"].iter().any(|term| raw.contains(term)) {
+        "ffmpeg"
+    } else if ["codec", "解码", "hevc"]
+        .iter()
+        .any(|term| raw.contains(term))
+    {
+        "codec"
+    } else if ["connect", "dns", "proxy", "tls", "网络"]
+        .iter()
+        .any(|term| raw.contains(term))
+    {
+        "network"
+    } else if ["http", "模型接口", "模型请求", "模型返回"]
+        .iter()
+        .any(|term| raw.contains(term))
+    {
+        "vlm_api"
+    } else {
+        "unknown"
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::ProjectInput;
+    use tokio::sync::oneshot;
+
+    struct TestRoot(std::path::PathBuf);
+    impl Drop for TestRoot {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    struct Fixture {
+        manager: Arc<QueueManager>,
+        store: Arc<AppStore>,
+        a: String,
+        b: String,
+        // Drop the live connections before cleaning up on Windows.
+        _root: TestRoot,
+    }
+    fn fixture() -> Fixture {
+        let root =
+            std::env::temp_dir().join(format!("videoscan_m6_queue_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let store = Arc::new(AppStore::open(&root.join("data")).unwrap());
+        let mut ids = Vec::new();
+        for name in ["a", "b"] {
+            let source = root.join(format!("{name}.mp4"));
+            std::fs::write(&source, format!("queue source {name}")).unwrap();
+            ids.push(
+                store
+                    .import_videos(&[source.to_string_lossy().into()], "default", false)
+                    .unwrap()
+                    .imported
+                    .remove(0)
+                    .id,
+            );
+        }
+        Fixture {
+            manager: QueueManager::new(store.clone()).unwrap(),
+            store,
+            a: ids.remove(0),
+            b: ids.remove(0),
+            _root: TestRoot(root),
+        }
+    }
+    fn claim_a(f: &Fixture) -> (QueueTask, CancellationToken) {
+        f.manager.enqueue(&[f.a.clone()], "full").unwrap();
+        let mut selected = f.manager.claim_tasks().unwrap();
+        assert_eq!(selected.len(), 1);
+        selected.remove(0)
+    }
+    struct CancellationWorker {
+        task: QueueTask,
+        token: CancellationToken,
+        noticed: oneshot::Receiver<()>,
+        exit: oneshot::Sender<()>,
+        done: tokio::task::JoinHandle<()>,
+    }
+    /// Use production claims and finalization. The worker really observes cancellation, then
+    /// remains alive until allowed to finish its final database write and exit.
+    fn cancellation_worker(f: &Fixture) -> CancellationWorker {
+        let (task, token) = claim_a(f);
+        let mut stale = f.store.get_video(&f.a).unwrap().unwrap();
+        let (noticed_tx, noticed) = oneshot::channel();
+        let (exit, exit_rx) = oneshot::channel();
+        let manager = f.manager.clone();
+        let running = task.clone();
+        let worker_token = token.clone();
+        let done = tokio::spawn(async move {
+            crate::runtime::scope(manager.context(worker_token.clone()), async {
+                worker_token.cancelled().await;
+                noticed_tx.send(()).unwrap();
+                exit_rx.await.unwrap();
+                stale.status = "cancelled".into();
+                manager.store.upsert_video(&stale).unwrap();
+                let error = anyhow!("任务已取消").context("模拟工作线程已保存断点并退出");
+                manager
+                    .finish_execution(&running, &worker_token, Some(&error))
+                    .unwrap();
+            })
+            .await;
+        });
+        CancellationWorker {
+            task,
+            token,
+            noticed,
+            exit,
+            done,
+        }
+    }
+
+    #[tokio::test]
+    async fn running_a_does_not_block_moving_and_deleting_b_and_nonforce_skips_only_a() {
+        let f = fixture();
+        let worker = cancellation_worker(&f);
+        f.manager.enqueue(&[f.b.clone()], "full").unwrap();
+        let p = f
+            .store
+            .upsert_project(&ProjectInput {
+                name: "移动目标".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        f.store
+            .move_videos_to_project(&[f.b.clone()], &p.id)
+            .unwrap();
+        assert_eq!(f.store.get_video(&f.b).unwrap().unwrap().project_id, p.id);
+        assert!(f.manager.is_video_running(&f.a));
+        assert!(!f.manager.is_video_running(&f.b));
+        assert_eq!(
+            f.manager
+                .cancel_tasks_for_videos(&[f.a.clone(), f.b.clone()])
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            f.store
+                .get_queue_task(&worker.task.id)
+                .unwrap()
+                .unwrap()
+                .status,
+            "running"
+        );
+        let deleted = f
+            .manager
+            .delete_videos(&[f.a.clone(), f.b.clone(), f.a.clone()], false, false)
+            .await;
+        assert_eq!(deleted.deleted_ids, vec![f.b.clone()]);
+        assert_eq!(deleted.skipped_running, vec![f.a.clone()]);
+        assert!(deleted.failed.is_empty(), "{:?}", deleted.failed);
+        assert!(!worker.token.is_cancelled());
+        assert!(f.store.get_video(&f.a).unwrap().is_some());
+        assert!(f.store.get_video(&f.b).unwrap().is_none());
+        f.manager.control(&worker.task.id, "cancel").unwrap();
+        worker.noticed.await.unwrap();
+        worker.exit.send(()).unwrap();
+        worker.done.await.unwrap();
+        assert!(!f.manager.is_video_running(&f.a));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn delete_and_dispatch_race_never_deletes_a_newly_claimed_video() {
+        let f = fixture();
+        let worker = cancellation_worker(&f);
+        f.manager.enqueue(&[f.b.clone()], "full").unwrap();
+        let gate = Arc::new(tokio::sync::Barrier::new(2));
+        let deleting = f.manager.clone();
+        let deleting_gate = gate.clone();
+        let ids = vec![f.b.clone()];
+        let deletion = tokio::spawn(async move {
+            deleting_gate.wait().await;
+            deleting.delete_videos(&ids, false, false).await
+        });
+        let dispatching = f.manager.clone();
+        let dispatch = tokio::spawn(async move {
+            gate.wait().await;
+            dispatching.claim_tasks().unwrap()
+        });
+        let result = deletion.await.unwrap();
+        let claimed = dispatch.await.unwrap();
+        assert!(result.failed.is_empty(), "{:?}", result.failed);
+        if let Some((task, token)) = claimed.first() {
+            assert_eq!(claimed.len(), 1);
+            assert_eq!(task.video_id, f.b);
+            assert_eq!(result.skipped_running, vec![f.b.clone()]);
+            assert!(result.deleted_ids.is_empty());
+            assert!(f.store.get_video(&f.b).unwrap().is_some());
+            f.manager.finish_execution(task, token, None).unwrap();
+        } else {
+            assert_eq!(result.deleted_ids, vec![f.b.clone()]);
+            assert!(result.skipped_running.is_empty());
+            assert!(f.store.get_video(&f.b).unwrap().is_none());
+            assert!(f
+                .store
+                .list_queue_tasks()
+                .unwrap()
+                .iter()
+                .all(|task| task.video_id != f.b));
+        }
+        f.manager.control(&worker.task.id, "cancel").unwrap();
+        worker.noticed.await.unwrap();
+        worker.exit.send(()).unwrap();
+        worker.done.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn running_worker_snapshot_keeps_new_project_on_video_and_queue_completion() {
+        let f = fixture();
+        let (task, token) = claim_a(&f);
+        let mut stale = f.store.get_video(&f.a).unwrap().unwrap();
+        let manager = f.manager.clone();
+        let (complete_tx, complete_rx) = oneshot::channel();
+        let worker = tokio::spawn(async move {
+            let result = tokio::select! {
+                _ = token.cancelled() => Err(anyhow!("任务已取消")),
+                _ = complete_rx => {
+                    stale.status = "completed".into();
+                    stale.manual_tags.push("运行中保存的结果".into());
+                    manager.store.upsert_video(&stale)
+                }
+            };
+            manager
+                .finish_execution(&task, &token, result.as_ref().err())
+                .unwrap();
+        });
+        tokio::task::yield_now().await;
+        let p = f
+            .store
+            .upsert_project(&ProjectInput {
+                name: "分析时移动".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        f.store
+            .move_videos_to_project(&[f.a.clone(), f.b.clone()], &p.id)
+            .unwrap();
+        assert!(f.manager.is_video_running(&f.a));
+        complete_tx.send(()).unwrap();
+        worker.await.unwrap();
+        let video = f.store.get_video(&f.a).unwrap().unwrap();
+        assert_eq!(video.project_id, p.id);
+        assert!(video
+            .manual_tags
+            .iter()
+            .any(|tag| tag == "运行中保存的结果"));
+        let task = f.store.list_queue_tasks().unwrap().remove(0);
+        assert_eq!(task.project_id, p.id);
+        assert_eq!(task.status, "completed");
+    }
+
+    #[tokio::test]
+    async fn forced_delete_waits_for_real_exit_and_leaves_other_videos_dispatchable() {
+        let f = fixture();
+        let worker = cancellation_worker(&f);
+        let stale = f.store.get_video(&f.a).unwrap().unwrap();
+        let ids = vec![f.a.clone()];
+        let deletion = f.manager.delete_videos(&ids, false, true);
+        let observe = async {
+            worker.noticed.await.unwrap();
+            assert!(worker.token.is_cancelled());
+            assert!(f.manager.is_video_running(&f.a));
+            assert!(
+                f.store.get_video(&f.a).unwrap().is_some(),
+                "必须等实际退出才能删除"
+            );
+            assert!(f.manager.enqueue(&[f.a.clone()], "detail").is_err());
+            assert!(f.manager.control(&worker.task.id, "retry").is_err());
+            let p = f
+                .store
+                .upsert_project(&ProjectInput {
+                    name: "等待时仍可移动".into(),
+                    ..Default::default()
+                })
+                .unwrap();
+            f.store
+                .move_videos_to_project(&[f.b.clone()], &p.id)
+                .unwrap();
+            f.manager.enqueue(&[f.b.clone()], "full").unwrap();
+            let selected = f.manager.claim_tasks().unwrap();
+            assert_eq!(selected.len(), 1);
+            assert_eq!(selected[0].0.video_id, f.b);
+            f.manager
+                .finish_execution(&selected[0].0, &selected[0].1, None)
+                .unwrap();
+            worker.exit.send(()).unwrap();
+        };
+        let (deleted, _) = tokio::time::timeout(Duration::from_secs(4), async {
+            tokio::join!(deletion, observe)
+        })
+        .await
+        .unwrap();
+        worker.done.await.unwrap();
+        assert_eq!(deleted.deleted_ids, ids);
+        assert!(deleted.skipped_running.is_empty());
+        assert!(deleted.failed.is_empty(), "{:?}", deleted.failed);
+        assert!(!f.manager.is_video_running(&f.a));
+        assert!(f.store.get_video(&f.a).unwrap().is_none());
+        assert!(f.store.get_queue_task(&worker.task.id).unwrap().is_none());
+        assert!(
+            f.store.upsert_video(&stale).is_err(),
+            "过期写回不可复活视频"
+        );
+        assert!(!f
+            .store
+            .update_task_progress(&worker.task.id, "detail", 0.9, None)
+            .unwrap());
+    }
+
+    #[tokio::test]
+    async fn forced_delete_timeout_preserves_live_video_but_deletes_idle_batch_member() {
+        let f = fixture();
+        let worker = cancellation_worker(&f);
+        let started = Instant::now();
+        let result = tokio::time::timeout(
+            Duration::from_secs(4),
+            f.manager
+                .delete_videos(&[f.a.clone(), f.b.clone()], false, true),
+        )
+        .await
+        .unwrap();
+        worker.noticed.await.unwrap();
+        assert!(started.elapsed() >= Duration::from_secs(3));
+        assert_eq!(result.deleted_ids, vec![f.b.clone()]);
+        assert!(result.skipped_running.is_empty());
+        assert_eq!(result.failed.len(), 1);
+        assert_eq!(result.failed[0].0, f.a);
+        assert!(result.failed[0].1.contains("3 秒"));
+        assert!(worker.token.is_cancelled());
+        assert!(f.manager.is_video_running(&f.a));
+        assert!(f.store.get_video(&f.a).unwrap().is_some());
+        assert!(f.store.get_video(&f.b).unwrap().is_none());
+        worker.exit.send(()).unwrap();
+        worker.done.await.unwrap();
+        let retry = f.manager.delete_videos(&[f.a.clone()], false, true).await;
+        assert_eq!(retry.deleted_ids, vec![f.a.clone()]);
+        assert!(retry.failed.is_empty());
+    }
+
+    fn event(
+        video_id: &str,
+        stage: &str,
+        progress: f32,
+        level: &str,
+        chunk: Option<&str>,
+    ) -> PipelineProgressEvent {
+        PipelineProgressEvent {
+            task_id: String::new(),
+            video_id: video_id.into(),
+            stage: stage.into(),
+            progress,
+            message: "实时进度或重试提示".into(),
+            level: level.into(),
+            timestamp: chrono::Utc::now().to_rfc3339(),
+            preview_frame_path: None,
+            active_segment: None,
+            stream_chunk: chunk.map(str::to_owned),
+        }
+    }
+    #[tokio::test]
+    async fn progress_throttles_writes_and_stream_chunks_never_write_even_for_stage_or_warning() {
+        let f = fixture();
+        let (task, token) = claim_a(&f);
+        let conn = rusqlite::Connection::open(f.store.db_path()).unwrap();
+        conn.execute_batch("CREATE TABLE progress_writes(task_id TEXT); CREATE TRIGGER audit_progress AFTER UPDATE OF current_stage,progress,last_status_note ON task_queue WHEN OLD.status='running' AND NEW.status='running' BEGIN INSERT INTO progress_writes VALUES(NEW.id); END;").unwrap();
+        let writes = || {
+            conn.query_row("SELECT count(*) FROM progress_writes", [], |r| {
+                r.get::<_, usize>(0)
+            })
+            .unwrap()
+        };
+        let state = Mutex::new(TaskProgress::default());
+        f.manager
+            .handle_progress(&task.id, &state, event(&f.a, "extract", 0.1, "info", None));
+        assert_eq!(writes(), 1);
+        state.lock().unwrap().last_persisted_at = Some(Instant::now() + Duration::from_secs(60));
+        f.manager
+            .handle_progress(&task.id, &state, event(&f.a, "extract", 0.2, "info", None));
+        for index in 0..100 {
+            f.manager.handle_progress(
+                &task.id,
+                &state,
+                event(
+                    &f.a,
+                    "enrich",
+                    index as f32 / 100.0,
+                    "warn",
+                    Some("真实流式文本"),
+                ),
+            );
+        }
+        assert_eq!(writes(), 1);
+        assert_eq!(
+            f.store
+                .get_queue_task(&task.id)
+                .unwrap()
+                .unwrap()
+                .current_stage,
+            "extract"
+        );
+        state.lock().unwrap().last_persisted_at = Some(Instant::now() - Duration::from_secs(1));
+        f.manager.handle_progress(
+            &task.id,
+            &state,
+            event(&f.a, "extract", 0.105, "info", None),
+        );
+        assert_eq!(writes(), 1, "400ms 后不足 1% 也不可写库");
+        f.manager
+            .handle_progress(&task.id, &state, event(&f.a, "extract", 0.12, "info", None));
+        assert_eq!(writes(), 2);
+        f.manager.handle_progress(
+            &task.id,
+            &state,
+            event(&f.a, "overview", 0.12, "info", None),
+        );
+        assert_eq!(writes(), 3, "阶段变化立即保存");
+        f.manager.handle_progress(
+            &task.id,
+            &state,
+            event(&f.a, "overview", 0.12, "warn", None),
+        );
+        assert_eq!(writes(), 4, "重试告警立即保存");
+        assert_eq!(
+            f.store
+                .get_queue_task(&task.id)
+                .unwrap()
+                .unwrap()
+                .last_status_note
+                .as_deref(),
+            Some("实时进度或重试提示")
+        );
+        f.manager.control(&task.id, "pause").unwrap();
+        f.manager
+            .handle_progress(&task.id, &state, event(&f.a, "detail", 0.9, "error", None));
+        assert_eq!(writes(), 4);
+        assert_eq!(
+            f.store.get_queue_task(&task.id).unwrap().unwrap().status,
+            "paused"
+        );
+        f.manager.finish_execution(&task, &token, None).unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_task_keeps_complete_error_causes_and_basic_category() {
+        let f = fixture();
+        let (task, token) = claim_a(&f);
+        let error = anyhow!("connection refused (10061)")
+            .context("请求模型接口失败")
+            .context("总览分析失败");
+        f.manager
+            .finish_execution(&task, &token, Some(&error))
+            .unwrap();
+        let failed = f.store.get_queue_task(&task.id).unwrap().unwrap();
+        assert_eq!(failed.status, "failed");
+        assert_eq!(failed.error_category.as_deref(), Some("network"));
+        let raw = failed.error_message.unwrap();
+        assert!(raw.contains("总览分析失败"));
+        assert!(raw.contains("请求模型接口失败"));
+        assert!(raw.contains("connection refused (10061)"));
+        assert!(failed.error_id.is_none());
+    }
+
     #[tokio::test]
     async fn pause_cancels_running_token_and_resume_preserves_checkpoint() {
         let root = std::env::temp_dir().join(format!("videoscan_queue_{}", uuid::Uuid::new_v4()));
@@ -392,11 +1214,14 @@ mod tests {
         running.progress = 0.6;
         store.update_queue_task(&running).unwrap();
         let token = CancellationToken::new();
-        manager
-            .active
-            .lock()
-            .unwrap()
-            .insert(task.id.clone(), token.clone());
+        manager.active.lock().unwrap().insert(
+            task.id.clone(),
+            ActiveTask {
+                video_id: task.video_id.clone(),
+                token: token.clone(),
+                exited: CancellationToken::new(),
+            },
+        );
         let paused = manager.control(&task.id, "pause").unwrap();
         assert!(token.is_cancelled());
         assert_eq!(paused.status, "paused");
