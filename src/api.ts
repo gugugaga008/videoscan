@@ -79,6 +79,8 @@ export const api = {
   backfillMissingCovers: () => invoke<number>("backfill_missing_covers"),
   getVideoPlaybackInfo: (videoId:string) => invoke<PlaybackInfo>("get_video_playback_info",{videoId}),
   ensurePreviewProxy: (videoId:string) => invoke<PlaybackInfo>("ensure_preview_proxy",{videoId}),
+  cancelPreviewProxy: (videoId:string) => invoke<PlaybackInfo>("cancel_preview_proxy",{videoId}),
+  stopLiveStream: () => invoke<void>("stop_live_stream"),
   globalSearch: (query: string, scope: SearchScope = "all") => invoke<GlobalSearchResult>("global_search", { query, scope }),
 
   listTagsSummary: (projectId?: string | null, folder?: string | null) =>

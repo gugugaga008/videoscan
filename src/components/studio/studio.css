@@ -117,7 +117,13 @@
 .video-studio .sw-player-hud { position: absolute; top: 10px; left: 10px; right: 10px; display: flex; justify-content: space-between; gap: 10px; pointer-events: none; }
 .video-studio .sw-player-hud span { background: rgb(0 0 0 / 65%); color: #f8fafc; padding: 4px 9px; border: 1px solid rgb(255 255 255 / 12%); border-radius: 7px; font: 10.5px "Cascadia Code", Consolas, monospace; backdrop-filter: blur(6px); white-space: nowrap; }
 .video-studio .sw-player-hud .sw-hud-story { font-family: inherit; overflow: hidden; text-overflow: ellipsis; }
+.video-studio .sw-player-hud .sw-hud-live { color: #fde68a; border-color: rgb(253 230 138 / 35%); }
 .video-studio .sw-player-hud span:last-child { margin-left: auto; flex-shrink: 0; }
+.video-studio .sw-live-status { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding-bottom: 10px; margin-bottom: 10px; border-bottom: 1px dashed var(--border); color: var(--amber); font-size: 11.5px; }
+.video-studio .sw-live-status svg { color: var(--amber); flex-shrink: 0; }
+.video-studio .sw-live-status .sw-muted { font-size: 11px; }
+.video-studio .sw-live-status .sw-button { margin-left: auto; }
+.video-studio .sw-live-status .sw-button + .sw-button { margin-left: 0; }
 .video-studio .sw-player-controls { padding: 12px 14px; background: var(--bg-card); border-top: 1px solid var(--border); }
 .video-studio .sw-controls-row { gap: 8px; }
 .video-studio .sw-speed select { padding: 4px 6px; font-size: 11px; min-height: 28px; }

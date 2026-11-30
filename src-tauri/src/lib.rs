@@ -349,6 +349,22 @@ mod desktop {
             .map_err(error)
     }
     #[tauri::command]
+    async fn cancel_preview_proxy(
+        state: State<'_, AppState>,
+        video_id: String,
+    ) -> Cmd<PlaybackInfo> {
+        let media = state.media.clone();
+        tauri::async_runtime::spawn_blocking(move || media.cancel_preview_proxy(&video_id))
+            .await
+            .map_err(error)?
+            .map_err(error)
+    }
+    #[tauri::command]
+    fn stop_live_stream(state: State<AppState>) -> Cmd<()> {
+        state.media.stop_live();
+        Ok(())
+    }
+    #[tauri::command]
     fn get_settings(state: State<AppState>) -> Cmd<AppSettings> {
         Ok(state.store.load_settings())
     }
@@ -1176,6 +1192,8 @@ mod desktop {
                 backfill_missing_covers,
                 get_video_playback_info,
                 ensure_preview_proxy,
+                cancel_preview_proxy,
+                stop_live_stream,
                 get_settings,
                 save_settings,
                 get_ffmpeg_mirrors,

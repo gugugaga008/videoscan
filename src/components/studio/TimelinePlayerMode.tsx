@@ -1,7 +1,7 @@
 import { reportFrontendFailure } from "../common/frontendErrors";
 import { SafeImage } from "../common/SafeImage";
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
-import { ArrowDown, ArrowRight, ExternalLink, Film, Pause, Play, Plus, Scissors } from "lucide-react";
+import { ArrowDown, ArrowRight, ExternalLink, Film, Pause, Play, Plus, Scissors, Zap } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent } from "react";
 import { useI18n } from "../../i18n";
 import { api } from "../../api";
@@ -11,6 +11,13 @@ import { studioMessages } from "./messages";
 import type { StoryItem } from "./model";
 import { EmptyStudio } from "./shared";
 import { activeStory, clampTime, clock, isInputTarget, numberText, parseTime, storyItems, validRange } from "./utils";
+
+/** Session-level native decode cache: "codec:pixFmt" → WebView2 plays the source file? */
+const sessionNativeSupport = new Map<string, boolean>();
+
+const GPU_LABELS: Record<string, string> = { "h264_nvenc": "NVENC", "h264_qsv": "QSV", "h264_amf": "AMF" };
+
+type PlayerMode = "proxy" | "native" | "live" | "probe";
 
 export function TimelinePlayerMode({ active = true }: { active?: boolean }) {
   const { t } = useI18n(studioMessages);
@@ -26,6 +33,9 @@ export function TimelinePlayerMode({ active = true }: { active?: boolean }) {
   const [follow, setFollow] = useState(true);
   const [mediaError, setMediaError] = useState("");
   const [playback, setPlayback] = useState<PlaybackInfo | null>(null);
+  const [playerMode, setPlayerMode] = useState<PlayerMode>("native");
+  const [streamOffsetSec, setStreamOffsetSec] = useState(0);
+  const [liveGen, setLiveGen] = useState(0);
   const [proxyProgress, setProxyProgress] = useState<PreviewProxyProgress | null>(null);
   const [loadingPlayback, setLoadingPlayback] = useState(true);
   const [fallback, setFallback] = useState(true);
@@ -38,22 +48,27 @@ export function TimelinePlayerMode({ active = true }: { active?: boolean }) {
   const currentTimeRef = useRef(currentTime);
   currentTimeRef.current = currentTime;
   const playbackRef = useRef<PlaybackInfo | null>(null);
+  const playerModeRef = useRef<PlayerMode>("native");
+  playerModeRef.current = playerMode;
   const resume = useRef({ sec: currentTime, play: false });
   const switching = useRef(false);
   const proxyRequest = useRef<object | null>(null);
-  const autoRequested = useRef(false);
   const [seekText, setSeekText] = useState("");
   const [clipStart, setClipStart] = useState(0);
   const [clipEnd, setClipEnd] = useState(Math.min(duration, 10));
   const [clipLabel, setClipLabel] = useState("");
   const [customClip, setCustomClip] = useState(false);
   const [clipError, setClipError] = useState("");
+  const probeTimer = useRef<number | undefined>(undefined);
+  const liveSeekTimer = useRef<number | undefined>(undefined);
+  const liveSeekTarget = useRef(0);
   const stories = useMemo(() => storyItems(video), [video]);
   const currentStory = useMemo(() => activeStory(stories, currentTime), [stories, currentTime]);
   const bins = video.extraction?.bins ?? [];
   const segments = video.overview?.detailSegments ?? [];
-  const canPlay = Boolean(playback && !fallback && (playback.proxyReady || playback.webviewCompatible));
+  const liveMode = playerMode === "live";
   const generating = Boolean(playback?.proxyGenerating || proxyProgress?.stage === "generating");
+  const hwLabel = playback ? GPU_LABELS[playback.hwEncoder] ?? "CPU" : "CPU";
   const previewFrames = useMemo(() => [
     ...(video.extraction?.frames ?? []),
     ...video.detailResults.flatMap((detail) => detail.frames),
@@ -64,24 +79,67 @@ export function TimelinePlayerMode({ active = true }: { active?: boolean }) {
   const cover = [video.coverPath, video.extraction?.coverPath].find((path) => path && !failedImages.has(path));
   const previewPath = nearestFrame?.path || cover || "";
 
-  const acceptPlaybackInfo = useCallback((info: PlaybackInfo) => {
-    const previous = playbackRef.current;
-    // An ensure response can arrive just after the completion event; keep the installed proxy.
-    if (previous?.proxyReady && !info.proxyReady) return;
-    if (previous?.streamUrl !== info.streamUrl) {
+  const activeUrl = useMemo(() => {
+    if (!playback) return "";
+    if (playerMode === "proxy") return playback.streamUrl;
+    if (playerMode === "live") {
+      const separator = playback.liveUrlTemplate.includes("?") ? "&" : "?";
+      return `${playback.liveUrlTemplate}${separator}start=${Math.max(0, streamOffsetSec).toFixed(3)}&gen=${liveGen}`;
+    }
+    return playback.sourceUrl;
+  }, [playback, playerMode, streamOffsetSec, liveGen]);
+  const activeUrlRef = useRef(activeUrl);
+  const showVideo = Boolean(playback) && !fallback;
+
+  const enterMode = useCallback((mode: PlayerMode, url: string) => {
+    if (activeUrlRef.current && activeUrlRef.current !== url) {
       switching.current = true;
       resume.current = { sec: currentTimeRef.current, play: resume.current.play || Boolean(player.current && !player.current.paused) };
       setMediaReady(false);
     }
+    activeUrlRef.current = url;
+    setPlayerMode(mode);
+  }, []);
+
+  const applyInfo = useCallback((info: PlaybackInfo) => {
     playbackRef.current = info;
     setPlayback(info);
+    setFallback(false);
+    setMediaError("");
     if (info.proxyReady) {
-      setFallback(false);
-      setMediaError("");
+      enterMode("proxy", info.streamUrl);
       setProxyProgress(null);
-    } else if (!info.webviewCompatible) setFallback(true);
-    else if (!previous) setFallback(false);
-  }, []);
+      return;
+    }
+    const decideLive = () => enterMode("live", `${info.liveUrlTemplate}&start=0&gen=0`);
+    if (info.playbackMode === "native") {
+      enterMode("native", info.sourceUrl);
+      return;
+    }
+    if (info.playbackMode === "probe_native") {
+      const key = `${info.codec}:${info.pixFmt}`;
+      const cached = sessionNativeSupport.get(key);
+      if (cached === true) {
+        enterMode("native", info.sourceUrl);
+        return;
+      }
+      if (cached === false) {
+        decideLive();
+        return;
+      }
+      // First time this session sees this codec pair: probe once on the real element.
+      enterMode("probe", info.sourceUrl);
+      if (probeTimer.current) window.clearTimeout(probeTimer.current);
+      probeTimer.current = window.setTimeout(() => {
+        probeTimer.current = undefined;
+        sessionNativeSupport.set(key, false);
+        setMediaError("");
+        decideLive();
+      }, 1800);
+      return;
+    }
+    decideLive();
+  }, [enterMode]);
 
   const requestProxy = useCallback(async () => {
     if (proxyRequest.current || playbackRef.current?.proxyGenerating) return;
@@ -91,7 +149,7 @@ export function TimelinePlayerMode({ active = true }: { active?: boolean }) {
     setProxyProgress({ videoId: video.id, percent: 0, stage: "generating", message: "" });
     try {
       const info = await api.ensurePreviewProxy(video.id);
-      if (sourceRef.current === key) acceptPlaybackInfo(info);
+      if (sourceRef.current === key) applyInfo(info);
     } catch (cause) {
       if (sourceRef.current === key) {
         const info = playbackRef.current;
@@ -101,7 +159,17 @@ export function TimelinePlayerMode({ active = true }: { active?: boolean }) {
     } finally {
       if (proxyRequest.current === request) proxyRequest.current = null;
     }
-  }, [acceptPlaybackInfo, sourceKey, video.id]);
+  }, [applyInfo, sourceKey, video.id]);
+
+  const cancelProxy = useCallback(async () => {
+    const key = sourceKey;
+    try {
+      const info = await api.cancelPreviewProxy(video.id);
+      if (sourceRef.current === key) applyInfo(info);
+    } catch (cause) {
+      notify(String(cause));
+    }
+  }, [applyInfo, notify, sourceKey, video.id]);
 
   const triggerFallback = useCallback((message: string) => {
     const element = player.current;
@@ -112,17 +180,17 @@ export function TimelinePlayerMode({ active = true }: { active?: boolean }) {
     setMediaReady(false);
     setFallback(true);
     setMediaError(message);
-    const cause=element?.error;
-    void reportFrontendFailure("player",new Error(`${message}${cause?` · MediaError ${cause.code}: ${cause.message}`:""} · videoWidth=${element?.videoWidth??0} videoHeight=${element?.videoHeight??0}`),{videoId:video.id,codec:video.meta?.codec,pixFmt:video.meta?.pixFmt,playerFallback:true});
-  }, [video.id,video.meta?.codec,video.meta?.pixFmt]);
+    const cause = element?.error;
+    void reportFrontendFailure("player", new Error(`${message}${cause ? ` · MediaError ${cause.code}: ${cause.message}` : ""} · videoWidth=${element?.videoWidth ?? 0} videoHeight=${element?.videoHeight ?? 0}`), { videoId: video.id, codec: video.meta?.codec, pixFmt: video.meta?.pixFmt, playerFallback: true });
+  }, [video.id, video.meta?.codec, video.meta?.pixFmt]);
 
   useEffect(() => {
     let disposed = false;
     let unlisten: (() => void) | undefined;
     const key = sourceKey;
     playbackRef.current = null;
+    activeUrlRef.current = "";
     proxyRequest.current = null;
-    autoRequested.current = false;
     setPlayback(null);
     setProxyProgress(null);
     setLoadingPlayback(true);
@@ -132,10 +200,16 @@ export function TimelinePlayerMode({ active = true }: { active?: boolean }) {
     setFailedImages(new Set());
     setLoadedImage("");
     setDuration(video.meta?.duration ?? 0);
+    setStreamOffsetSec(0);
+    setLiveGen(0);
+    if (probeTimer.current) { window.clearTimeout(probeTimer.current); probeTimer.current = undefined; }
+    if (liveSeekTimer.current) { window.clearTimeout(liveSeekTimer.current); liveSeekTimer.current = undefined; }
+    // Leaving a video stops its realtime transcode immediately (no orphan FFmpeg).
+    void api.stopLiveStream().catch(() => undefined);
     const load = async () => {
       try {
         const info = await api.getVideoPlaybackInfo(video.id);
-        if (!disposed && sourceRef.current === key) acceptPlaybackInfo(info);
+        if (!disposed && sourceRef.current === key) applyInfo(info);
       } catch (cause) {
         if (!disposed && sourceRef.current === key) setMediaError(t("studio.player.infoFailed", { message: String(cause) }));
       } finally {
@@ -149,53 +223,13 @@ export function TimelinePlayerMode({ active = true }: { active?: boolean }) {
       if (event.stage === "error") {
         const info = playbackRef.current;
         if (info) { playbackRef.current = { ...info, proxyGenerating: false }; setPlayback(playbackRef.current); }
-        setFallback(true);
       }
     }).then((off) => { if (disposed) off(); else unlisten = off; }).catch((cause) => {
       if (!disposed) setMediaError(t("studio.player.progressFailed", { message: String(cause) }));
     });
     void load();
     return () => { disposed = true; unlisten?.(); };
-  }, [acceptPlaybackInfo, sourceKey, t, video.id]);
-
-  useEffect(() => {
-    if (playback?.proxyGenerating) autoRequested.current = true;
-    if (!active || !playback || playback.webviewCompatible || playback.proxyReady || playback.proxyGenerating || autoRequested.current) return;
-    autoRequested.current = true;
-    void requestProxy();
-  }, [active, playback, requestProxy]);
-
-  // Recover if the completion event was emitted while this mode was being mounted.
-  useEffect(() => {
-    if (!generating) return;
-    const key = sourceKey;
-    let disposed = false;
-    let pending = false;
-    const timer = window.setInterval(() => {
-      if (pending) return;
-      pending = true;
-      void api.getVideoPlaybackInfo(video.id).then((info) => {
-        if (disposed || sourceRef.current !== key) return;
-        acceptPlaybackInfo(info);
-        if (!info.proxyReady && !info.proxyGenerating) {
-          setProxyProgress((last) => last?.stage === "error" ? last : { videoId: video.id, percent: 0, stage: "error", message: t("studio.player.proxyStopped") });
-        }
-      }).catch((cause) => {
-        if (!disposed && sourceRef.current === key) {
-          setProxyProgress({ videoId: video.id, percent: 0, stage: "error", message: String(cause) });
-          const info = playbackRef.current;
-          if (info) { playbackRef.current = { ...info, proxyGenerating: false }; setPlayback(playbackRef.current); }
-        }
-      }).finally(() => { pending = false; });
-    }, 1500);
-    return () => { disposed = true; window.clearInterval(timer); };
-  }, [acceptPlaybackInfo, generating, sourceKey, t, video.id]);
-
-  useEffect(() => {
-    if (!active || !canPlay || mediaReady) return;
-    const timer = window.setTimeout(() => triggerFallback(t("studio.player.decodeTimeout")), 12_000);
-    return () => window.clearTimeout(timer);
-  }, [active, canPlay, mediaReady, playback?.streamUrl, t, triggerFallback]);
+  }, [applyInfo, sourceKey, t, video.id]);
 
   const play = useCallback(async () => {
     if (!player.current) return;
@@ -207,14 +241,26 @@ export function TimelinePlayerMode({ active = true }: { active?: boolean }) {
   }, [t, triggerFallback]);
 
   const localSeek = useCallback((sec: number, autoplay = false) => {
-    const element = player.current;
     if (!Number.isFinite(sec)) return;
-    const total = element && Number.isFinite(element.duration) ? element.duration : duration;
-    const position = total > 0 ? clampTime(sec, total) : Math.max(0, sec);
+    const position = duration > 0 ? clampTime(sec, duration) : Math.max(0, sec);
     resume.current = { sec: position, play: autoplay || resume.current.play };
-    if (element && element.readyState >= 1) element.currentTime = position;
     setCurrentTime(position);
-    if (autoplay && element) void play();
+    if (playerModeRef.current === "live") {
+      // Realtime streams restart at the target second; debounce rapid scrubbing 150ms.
+      liveSeekTarget.current = position;
+      if (liveSeekTimer.current) window.clearTimeout(liveSeekTimer.current);
+      liveSeekTimer.current = window.setTimeout(() => {
+        liveSeekTimer.current = undefined;
+        const target = liveSeekTarget.current;
+        setStreamOffsetSec(target);
+        setLiveGen((value) => value + 1);
+      }, 150);
+      if (autoplay) resume.current.play = true;
+    } else {
+      const element = player.current;
+      if (element && element.readyState >= 1) element.currentTime = position;
+      if (autoplay && element) void play();
+    }
   }, [duration, play, setCurrentTime]);
 
   const applyRequest = useCallback(() => {
@@ -228,14 +274,30 @@ export function TimelinePlayerMode({ active = true }: { active?: boolean }) {
   useEffect(() => { if (player.current) player.current.playbackRate = speed; }, [speed]);
   useEffect(() => {
     const element = player.current;
-    return () => element?.pause();
+    return () => {
+      element?.pause();
+      if (probeTimer.current) { window.clearTimeout(probeTimer.current); probeTimer.current = undefined; }
+      if (liveSeekTimer.current) { window.clearTimeout(liveSeekTimer.current); liveSeekTimer.current = undefined; }
+      void api.stopLiveStream().catch(() => undefined);
+    };
   }, []);
 
   const togglePlay = useCallback(() => {
     const element = player.current;
     if (!element) return;
-    if (element.paused) void play(); else element.pause();
-  }, [play]);
+    if (element.paused) {
+      if (liveMode && element.ended) localSeek(resume.current.sec, true);
+      else void play();
+    } else element.pause();
+  }, [liveMode, localSeek, play]);
+
+  // 12-second decode watchdog: native/proxy/live modes that never paint fall back to
+  // real keyframes + system-player options instead of hanging on a black screen.
+  useEffect(() => {
+    if (!active || loadingPlayback || !showVideo || mediaReady || playerMode === "probe" || !activeUrl) return;
+    const timer = window.setTimeout(() => triggerFallback(t("studio.player.decodeTimeout")), 12_000);
+    return () => window.clearTimeout(timer);
+  }, [active, loadingPlayback, showVideo, mediaReady, playerMode, activeUrl, t, triggerFallback]);
 
   useEffect(() => {
     if (!active) return;
@@ -315,49 +377,117 @@ export function TimelinePlayerMode({ active = true }: { active?: boolean }) {
     <div className={`sw-player-layout ${layout}`}>
       <div className="sw-player-column">
         <div className="sw-video-stage">
-          {(loadingPlayback || fallback || generating || proxyProgress?.stage === "error") && <div className="sw-compat-panel" aria-live="polite">
-            <strong>{t(loadingPlayback ? "studio.player.loadingInfo" : generating ? "studio.player.proxyGenerating" : "studio.player.fallbackTitle")}</strong>
+          {(loadingPlayback || fallback) && <div className="sw-compat-panel" aria-live="polite">
+            <strong>{t(loadingPlayback ? "studio.player.loadingInfo" : "studio.player.fallbackTitle")}</strong>
             {!loadingPlayback && playback && !playback.webviewCompatible && <p>{t("studio.player.compatReason", { codec: playback.codec, pixFmt: playback.pixFmt || t("studio.noData") })}</p>}
-            {generating && <div className="sw-compat-progress"><progress max={100} value={proxyProgress?.percent ?? 0} aria-label={t("studio.player.proxyGenerating")} /><span>{t("studio.player.proxyPercent", { percent: Math.round(proxyProgress?.percent ?? 0) })}</span></div>}
             {proxyProgress?.stage === "error" && <p className="sw-error" role="alert">{t("studio.player.proxyFailed", { message: proxyProgress.message })}</p>}
             <div className="sw-actions">
-              {!playback?.proxyReady && <button type="button" className="sw-button sw-primary" disabled={loadingPlayback || generating} onClick={() => void requestProxy()}>{t(proxyProgress?.stage === "error" ? "studio.player.retryProxy" : "studio.player.generateProxy")}</button>}
-              {playback?.proxyReady && fallback && <button type="button" className="sw-button" onClick={() => { setMediaReady(false); setFallback(false); setMediaError(""); }}>{t("studio.player.retryPlayback")}</button>}
+              {!fallback && <button type="button" className="sw-button" onClick={() => { if (playbackRef.current) applyInfo(playbackRef.current); }}>{t("studio.player.liveRetry")}</button>}
+              {!playback?.proxyReady && <button type="button" className="sw-button sw-primary" disabled={loadingPlayback || generating} onClick={() => void requestProxy()}>{t(generating ? "studio.player.caching" : "studio.player.generateProxy", { percent: Math.round(proxyProgress?.percent ?? 0) })}</button>}
               <button type="button" className="sw-button" onClick={() => void openFile(video.filePath)}><ExternalLink size={14} />{t("studio.player.openSystem")}</button>
             </div>
           </div>}
           <div className="sw-video-wrap">
-            {canPlay ? <video key={playback!.streamUrl} ref={player} src={playback!.streamUrl} controls playsInline preload="auto"
+            {showVideo ? <video key={activeUrl} ref={player} src={activeUrl} controls={!liveMode} playsInline preload="auto"
               onLoadedMetadata={(event) => {
                 const element = event.currentTarget;
+                if (playerMode === "probe") return;
                 if (element.videoWidth === 0 || element.videoHeight === 0) { triggerFallback(t("studio.player.zeroDimensions")); return; }
-                const total = element.duration;
-                if (Number.isFinite(total) && total > 0) setDuration(total);
                 element.playbackRate = speed;
-                element.currentTime = clampTime(resume.current.sec, Number.isFinite(total) ? total : duration);
-                setCurrentTime(element.currentTime);
-                setMediaError("");
-                applyRequest();
-                if (active && resume.current.play) void play();
+                if (liveMode) {
+                  setMediaError("");
+                  setMediaReady(true);
+                  if (active && resume.current.play) void play();
+                } else {
+                  const total = element.duration;
+                  if (Number.isFinite(total) && total > 0) setDuration(total);
+                  element.currentTime = clampTime(resume.current.sec, Number.isFinite(total) ? total : duration);
+                  setCurrentTime(element.currentTime);
+                  setMediaError("");
+                  applyRequest();
+                  if (active && resume.current.play) void play();
+                }
               }}
               onLoadedData={(event) => {
-                if (event.currentTarget.videoWidth === 0 || event.currentTarget.videoHeight === 0) { triggerFallback(t("studio.player.zeroDimensions")); return; }
+                const element = event.currentTarget;
+                if (playerMode === "probe") {
+                  if (element.videoWidth > 0 && element.videoHeight > 0) {
+                    const key = `${playback?.codec}:${playback?.pixFmt}`;
+                    if (probeTimer.current) { window.clearTimeout(probeTimer.current); probeTimer.current = undefined; }
+                    sessionNativeSupport.set(key, true);
+                    setPlayerMode("native");
+                  }
+                  return;
+                }
+                if (element.videoWidth === 0 || element.videoHeight === 0) { triggerFallback(t("studio.player.zeroDimensions")); return; }
                 switching.current = false;
                 setMediaReady(true);
               }}
               onCanPlay={(event) => {
-                if (event.currentTarget.videoWidth === 0 || event.currentTarget.videoHeight === 0) { triggerFallback(t("studio.player.zeroDimensions")); return; }
+                const element = event.currentTarget;
+                if (playerMode === "probe") {
+                  if (element.videoWidth > 0 && element.videoHeight > 0) {
+                    const key = `${playback?.codec}:${playback?.pixFmt}`;
+                    if (probeTimer.current) { window.clearTimeout(probeTimer.current); probeTimer.current = undefined; }
+                    sessionNativeSupport.set(key, true);
+                    setPlayerMode("native");
+                  }
+                  return;
+                }
+                if (element.videoWidth === 0 || element.videoHeight === 0) { triggerFallback(t("studio.player.zeroDimensions")); return; }
                 switching.current = false;
                 setMediaReady(true);
               }}
               onWaiting={() => setMediaReady(false)}
-              onTimeUpdate={(event) => { if (event.currentTarget.readyState >= 1) setCurrentTime(event.currentTarget.currentTime); }}
-              onSeeking={(event) => { resume.current.sec = event.currentTarget.currentTime; setCurrentTime(event.currentTarget.currentTime); }}
+              onTimeUpdate={(event) => {
+                const element = event.currentTarget;
+                if (element.readyState < 1) return;
+                if (liveMode) setCurrentTime(Math.min(duration > 0 ? duration : Number.MAX_SAFE_INTEGER, streamOffsetSec + element.currentTime));
+                else setCurrentTime(element.currentTime);
+              }}
+              onSeeking={(event) => {
+                if (liveMode) return;
+                resume.current.sec = event.currentTarget.currentTime;
+                setCurrentTime(event.currentTarget.currentTime);
+              }}
               onPlay={() => { resume.current.play = true; setPlaying(true); }}
               onPause={() => { if (!switching.current) resume.current.play = false; setPlaying(false); }}
-              onEnded={() => { resume.current.play = false; setPlaying(false); }}
+              onEnded={(event) => {
+                if (liveMode) {
+                  const effective = Math.min(duration > 0 ? duration : Number.MAX_SAFE_INTEGER, streamOffsetSec + event.currentTarget.currentTime);
+                  if (duration > 0 && effective < duration - 0.5) {
+                    // The stream hit the file tail region early: continue from where it stopped.
+                    setStreamOffsetSec(effective);
+                    setLiveGen((value) => value + 1);
+                  } else {
+                    resume.current.play = false;
+                    setPlaying(false);
+                  }
+                  return;
+                }
+                resume.current.play = false;
+                setPlaying(false);
+              }}
               onRateChange={(event) => setSpeed(event.currentTarget.playbackRate)}
-              onError={() => triggerFallback(t("studio.player.mediaError"))}
+              onError={(event) => {
+                if (event.currentTarget !== player.current) return;
+                if (playerMode === "probe") {
+                  const key = `${playback?.codec}:${playback?.pixFmt}`;
+                  if (probeTimer.current) { window.clearTimeout(probeTimer.current); probeTimer.current = undefined; }
+                  sessionNativeSupport.set(key, false);
+                  setMediaError("");
+                  enterMode("live", `${playback?.liveUrlTemplate ?? ""}&start=0&gen=${liveGen + 1}`);
+                  setLiveGen((value) => value + 1);
+                  setStreamOffsetSec(0);
+                  return;
+                }
+                if (playerMode === "live") {
+                  setMediaError(t("studio.player.liveFailed", { message: mediaError || t("studio.player.mediaError") }));
+                  setFallback(true);
+                  return;
+                }
+                triggerFallback(t("studio.player.mediaError"));
+              }}
               aria-label={video.overview?.title || video.filename} /> : <div className="sw-frame-fallback">
               {previewPath ? <SafeImage key={previewPath} src={convertFileSrc(previewPath)} alt={nearestFrame ? t("studio.player.frameAt", { time: clock(nearestFrame.timestamp) }) : t("studio.player.coverPreview")}
                 style={{ opacity: loadedImage === previewPath ? 1 : 0 }}
@@ -369,16 +499,26 @@ export function TimelinePlayerMode({ active = true }: { active?: boolean }) {
               {previewPath && <span className="sw-frame-caption">{nearestFrame ? t("studio.player.frameAt", { time: clock(nearestFrame.timestamp) }) : t("studio.player.coverPreview")}</span>}
             </div>}
             <div className="sw-player-hud">
+              {playerMode === "probe" && <span className="sw-hud-live">{t("studio.player.probeNative")}</span>}
+              {liveMode && <span className="sw-hud-live"><Zap size={11} aria-hidden="true" />{t("studio.player.liveBadge", { hw: hwLabel })}</span>}
               {currentStory && <span className="sw-hud-story">{t("studio.player.current", { title: currentStory.title })}</span>}
               <span>{t("studio.player.time", { current: clock(currentTime), total: clock(duration) })}</span>
             </div>
           </div>
-          {!canPlay && previewFrames.length > 0 && <p className="sw-frame-hint">{t("studio.player.galleryHint")}</p>}
+          {!showVideo && previewFrames.length > 0 && <p className="sw-frame-hint">{t("studio.player.galleryHint")}</p>}
           {mediaError && <div className="sw-alert" role="alert">{mediaError}</div>}
           <div className="sw-player-controls">
+            {liveMode && <div className="sw-live-status">
+              <Zap size={12} aria-hidden="true" />
+              <span className="sw-mono">{t("studio.player.liveBadge", { hw: hwLabel })}</span>
+              {generating
+                ? <><span className="sw-muted">{t("studio.player.caching", { percent: Math.round(proxyProgress?.percent ?? 0) })}</span><button type="button" className="sw-button sw-small" onClick={() => void cancelProxy()}>{t("studio.player.cancelCache")}</button></>
+                : !playback?.proxyReady && <button type="button" className="sw-button sw-small" onClick={() => void requestProxy()}>{t("studio.player.cacheLocal")}</button>}
+              <button type="button" className="sw-button sw-small" onClick={() => void openFile(video.filePath)}><ExternalLink size={12} />{t("studio.player.openSystem")}</button>
+            </div>}
             <div className="sw-toolbar sw-controls-row">
               <div className="sw-actions">
-                <button type="button" className="sw-button sw-primary" onClick={togglePlay} disabled={!canPlay || duration <= 0}>{playing ? <Pause size={14} /> : <Play size={14} />}{t(playing ? "studio.player.pause" : "studio.player.play")}</button>
+                <button type="button" className="sw-button sw-primary" onClick={togglePlay} disabled={!showVideo || duration <= 0}>{playing ? <Pause size={14} /> : <Play size={14} />}{t(playing ? "studio.player.pause" : "studio.player.play")}</button>
                 {[-10, -5, 5, 10].map((seconds) => <button type="button" key={seconds} className="sw-button sw-small" aria-label={t("studio.player.skip", { seconds })} disabled={duration <= 0} onClick={() => localSeek(currentTime + seconds)}>{seconds > 0 ? "+" : ""}{seconds}</button>)}
                 <label className="sw-speed"><span className="sw-sr-only">{t("studio.player.speed")}</span><select value={speed} onChange={(event) => setSpeed(Number(event.target.value))}>
                   {Array.from(new Set([0.5, 1, 1.5, 2, 3, speed])).sort((a, b) => a - b).map((rate) => <option key={rate} value={rate}>{t("studio.player.rate", { rate })}</option>)}

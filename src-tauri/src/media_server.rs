@@ -31,6 +31,7 @@ use tauri::{AppHandle, Emitter};
 use tokio::{
     io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
+    process::Child,
     sync::Semaphore,
 };
 use tokio_util::sync::CancellationToken;
@@ -38,10 +39,18 @@ use tokio_util::sync::CancellationToken;
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PlaybackInfo {
+    /// Recommended first-play URL: proxy > source(native/probe_native) > live stream.
     pub stream_url: String,
+    /// Range-servable original file URL (/media?...).
     pub source_url: String,
+    /// Realtime transcoding template; the frontend appends &start=<sec>&gen=<n>.
+    pub live_url_template: String,
+    /// "proxy" | "native" | "probe_native" | "live_transcode"
+    pub playback_mode: String,
     pub proxy_ready: bool,
     pub proxy_generating: bool,
+    /// "h264_nvenc" | "h264_qsv" | "h264_amf" | "libx264"
+    pub hw_encoder: String,
     pub codec: String,
     pub pix_fmt: String,
     pub webview_compatible: bool,
@@ -90,6 +99,16 @@ struct ProxyStamp {
     proxy: FileStamp,
 }
 
+/// One realtime live-transcode session. A new request anywhere immediately
+/// cancels the previous token, killing its FFmpeg child within milliseconds.
+#[allow(dead_code)]
+struct LiveSession {
+    video_id: String,
+    start_sec: f64,
+    generation: u64,
+    token: CancellationToken,
+}
+
 pub struct MediaServer {
     store: Arc<AppStore>,
     app: Option<AppHandle>,
@@ -99,6 +118,13 @@ pub struct MediaServer {
     validated: Mutex<HashMap<PathBuf, ProxyStamp>>,
     proxy_slots: Arc<Semaphore>,
     shutdown: CancellationToken,
+    /// Probed once at startup: h264_nvenc → h264_qsv → h264_amf → libx264.
+    hw_encoder: Mutex<Option<String>>, 
+    /// The single active realtime transcode stream (global preemption).
+    live: Mutex<Option<LiveSession>>,
+    /// PIDs of live transcode children (removed only after kill+wait completes).
+    live_pids: Mutex<std::collections::HashSet<u32>>,
+    live_generation: std::sync::atomic::AtomicU64,
 }
 
 impl Drop for MediaServer {
@@ -111,6 +137,14 @@ impl Drop for MediaServer {
             .values()
         {
             job.token.cancel();
+        }
+        if let Some(live) = self
+            .live
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            live.token.cancel();
         }
     }
 }
@@ -131,9 +165,25 @@ impl MediaServer {
             validated: Mutex::new(HashMap::new()),
             proxy_slots: Arc::new(Semaphore::new(1)),
             shutdown: CancellationToken::new(),
+            hw_encoder: Mutex::new(None),
+            live: Mutex::new(None),
+            live_pids: Mutex::new(std::collections::HashSet::new()),
+            live_generation: std::sync::atomic::AtomicU64::new(0),
         });
         let weak = Arc::downgrade(&server);
         let shutdown = server.shutdown.clone();
+        // Probe the best available hardware encoder once in the background; until it
+        // finishes, live/offline transcoding safely falls back to libx264.
+        {
+            let weak = weak.clone();
+            let shutdown = shutdown.clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::select! {
+                    _ = shutdown.cancelled() => {},
+                    _ = probe_hardware_encoder(&weak) => {},
+                }
+            });
+        }
         tauri::async_runtime::spawn(async move {
             let connections = Arc::new(Semaphore::new(32));
             loop {
@@ -174,10 +224,45 @@ impl MediaServer {
             .is_empty()
     }
 
+    /// True while any realtime transcode child is alive (tests + diagnostics).
+    pub fn live_active(&self) -> bool {
+        self.live
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+    }
+
+    /// PIDs of live-transcode children that are still alive; each PID is removed only
+    /// after kill+wait completes, which lets tests prove instant preemption cleanup.
+    pub fn live_child_pids(&self) -> Vec<u32> {
+        self.live_pids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .copied()
+            .collect()
+    }
+
+    /// Cancel the active realtime stream (called when the player leaves a video).
+    pub fn stop_live(&self) {
+        if let Some(session) = self.live.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            session.token.cancel();
+        }
+    }
+
     fn record(&self, id: &str) -> Result<VideoRecord> {
         self.store
             .get_video(id)?
             .ok_or_else(|| anyhow!("未找到视频记录，可能已从媒体库删除"))
+    }
+
+    /// Cached hardware encoder name; "libx264" until the startup probe finishes.
+    pub fn hw_encoder(&self) -> String {
+        self.hw_encoder
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .unwrap_or_else(|| "libx264".into())
     }
 
     fn url(&self, id: &str, kind: &str) -> String {
@@ -188,6 +273,13 @@ impl MediaServer {
             .append_pair("kind", kind)
             .append_pair("token", &self.session_token);
         url.to_string()
+    }
+
+    fn live_url_template(&self, id: &str) -> String {
+        format!(
+            "http://{}/media/live?video_id={}&token={}",
+            self.address, id, self.session_token
+        )
     }
 
     fn binary(&self, probe: bool) -> Result<String> {
@@ -272,15 +364,29 @@ impl MediaServer {
             });
         let compatible = is_webview_compatible(Path::new(&record.file_path), &meta);
         let source_url = self.url(video_id, "source");
+        let live_url_template = self.live_url_template(video_id);
+        let (playback_mode, stream_url) = if proxy_ready {
+            ("proxy", self.url(video_id, "proxy"))
+        } else {
+            let native_probe = native_probe_class(Path::new(&record.file_path), &meta);
+            match native_probe {
+                // WebView2 definitely plays these directly; zero-cost instant start.
+                NativeClass::Native => ("native", source_url.clone()),
+                // HEVC/AV1 in an MP4-family container: let the frontend probe once
+                // (1.8s), then remember the answer for this session.
+                NativeClass::ProbeNative => ("probe_native", source_url.clone()),
+                // MKV/AVI/WMV/TS/... or exotic bit depths: realtime transcode at once.
+                NativeClass::Live => ("live_transcode", live_url_template.clone()),
+            }
+        };
         Ok(PlaybackInfo {
-            stream_url: if proxy_ready {
-                self.url(video_id, "proxy")
-            } else {
-                source_url.clone()
-            },
+            stream_url,
             source_url,
+            live_url_template,
+            playback_mode: playback_mode.into(),
             proxy_ready,
             proxy_generating,
+            hw_encoder: self.hw_encoder(),
             codec: meta.codec.clone(),
             pix_fmt: meta.pix_fmt.clone(),
             webview_compatible: compatible,
@@ -379,6 +485,22 @@ impl MediaServer {
         Ok(info)
     }
 
+    /// Tier 2 is purely optional: cancel an in-flight offline proxy generation.
+    pub fn cancel_preview_proxy(&self, video_id: &str) -> Result<PlaybackInfo> {
+        let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(job) = jobs.remove(video_id) {
+            job.token.cancel();
+            self.emit_proxy(
+                video_id,
+                0.0,
+                "error",
+                "已取消本地预览缓存任务",
+            );
+        }
+        drop(jobs);
+        self.get_video_playback_info(video_id)
+    }
+
     fn emit_proxy(&self, video_id: &str, percent: f64, stage: &str, message: &str) {
         if let Some(app) = &self.app {
             if let Err(error) = app.emit(
@@ -431,12 +553,15 @@ impl MediaServer {
             }
         }
         let _cleanup = Cleanup(tmp.clone());
+        let mut encoder_args = offline_h264_args(&self.hw_encoder());
+        encoder_args.push("-progress");
+        encoder_args.push("pipe:1");
         let mut child = frame_picker::hidden_cmd(&ffmpeg)
             .args(["-v", "error", "-nostdin", "-y", "-i"]).arg(&record.file_path)
             .args(["-map", "0:v:0", "-map", "0:a:0?", "-sn", "-dn", "-vf",
-                "scale=w='min(1280,iw)':h='min(720,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2,format=yuv420p",
-                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "25", "-profile:v", "high", "-level", "4.1", "-threads", "2",
-                "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", "-progress", "pipe:1"])
+                "scale=w='min(1280,iw)':h='min(720,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2,format=yuv420p"])
+            .args(&encoder_args)
+            .args(["-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart"])
             .arg(&tmp).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().context("无法启动预览转码 FFmpeg")?;
         let stdout = child.stdout.take().context("无法读取 FFmpeg 预览进度")?;
         let mut stderr = child.stderr.take().context("无法读取 FFmpeg 错误输出")?;
@@ -523,6 +648,22 @@ impl ProxyJob {
 
 /// Container, video bit depth/chroma/profile, and audio must all be supported by WebView2.
 pub fn is_webview_compatible(path: &Path, meta: &VideoMeta) -> bool {
+    matches!(native_probe_class(path, meta), NativeClass::Native)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NativeClass {
+    /// Standard H.264/VP8/VP9 8-bit: WebView2 plays the source file directly.
+    Native,
+    /// HEVC/AV1 inside an MP4-family container: many WebView2 installs decode
+    /// these natively — probe once per session, fall back to live on failure.
+    ProbeNative,
+    /// Anything else (MKV/AVI/TS/exotic pix_fmt): start the live transcode at once.
+    Live,
+}
+
+/// Three-tier playback classification for `PlaybackInfo.playback_mode`.
+fn native_probe_class(path: &Path, meta: &VideoMeta) -> NativeClass {
     let ext = path
         .extension()
         .and_then(|x| x.to_str())
@@ -532,21 +673,140 @@ pub fn is_webview_compatible(path: &Path, meta: &VideoMeta) -> bool {
     let pix_fmt = meta.pix_fmt.to_ascii_lowercase();
     let audio = meta.audio_codec.to_ascii_lowercase();
     if !matches!(pix_fmt.as_str(), "yuv420p" | "yuvj420p") {
-        return false;
+        return NativeClass::Live;
     }
     match ext.as_str() {
         "mp4" | "m4v" => {
-            codec == "h264"
+            if codec == "h264"
                 && !["10", "4:2:2", "4:4:4"]
                     .iter()
                     .any(|value| meta.profile.contains(value))
                 && matches!(audio.as_str(), "" | "aac" | "mp3")
+            {
+                NativeClass::Native
+            } else if matches!(codec.as_str(), "hevc" | "h265" | "av1")
+                && matches!(audio.as_str(), "" | "aac" | "mp3")
+            {
+                NativeClass::ProbeNative
+            } else {
+                NativeClass::Live
+            }
+        }
+        "mov" => {
+            // MOV is an MP4-family container: WebView2 handles H.264 directly and
+            // often HEVC too (device dependent), so probe HEVC instead of forcing live.
+            if matches!(codec.as_str(), "hevc" | "h265" | "av1") {
+                NativeClass::ProbeNative
+            } else {
+                NativeClass::Live
+            }
         }
         "webm" => {
-            matches!(codec.as_str(), "vp8" | "vp9")
+            if matches!(codec.as_str(), "vp8" | "vp9")
                 && matches!(audio.as_str(), "" | "opus" | "vorbis")
+            {
+                NativeClass::Native
+            } else {
+                NativeClass::Live
+            }
         }
-        _ => false,
+        _ => NativeClass::Live,
+    }
+}
+
+/// Probe once at startup: NVIDIA → Intel → AMD → libx264. Each attempt uses a tiny
+/// synthetic 1-frame source so failures resolve in well under 150 ms normally.
+async fn probe_hardware_encoder(server: &std::sync::Weak<MediaServer>) {
+    let ffmpeg = {
+        let Some(server) = server.upgrade() else { return };
+        let settings = server.store.load_settings();
+        let Some((path, _)) = ffmpeg_installer::discover(
+            &settings.ffmpeg_path,
+            &server.store.data_dir(),
+            "ffmpeg",
+        ) else {
+            return;
+        };
+        path.to_string_lossy().into_owned()
+    };
+    let mut encoder = "libx264".to_string();
+    for candidate in ["h264_nvenc", "h264_qsv", "h264_amf"] {
+        if probe_encoder_once(&ffmpeg, candidate).await {
+            encoder = candidate.into();
+            break;
+        }
+    }
+    if let Some(server) = server.upgrade() {
+        *server
+            .hw_encoder
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(encoder);
+    }
+}
+
+async fn probe_encoder_once(ffmpeg: &str, encoder: &str) -> bool {
+    let mut command = ffmpeg_installer::hidden_command(ffmpeg);
+    command
+        .args([
+            "-v", "error", "-nostdin", "-f", "lavfi", "-i",
+            "color=c=black:s=256x144:d=0.1", "-frames:v", "1", "-pix_fmt", "yuv420p",
+            "-c:v",
+        ])
+        .arg(encoder)
+        .args(["-f", "null", "-"]);
+    command.stdout(Stdio::null()).stderr(Stdio::null());
+    let child = tokio::process::Command::from(command).kill_on_drop(true).spawn();
+    match child {
+        Ok(mut child) => {
+            match tokio::time::timeout(Duration::from_millis(2500), child.wait()).await {
+                Ok(Ok(status)) => status.success(),
+                _ => {
+                    let _ = child.start_kill();
+                    let _ = child.wait().await;
+                    false
+                }
+            }
+        }
+        Err(_) => false,
+    }
+}
+
+/// Low-latency realtime encoder arguments for `/media/live`.
+fn live_h264_args(encoder: &str) -> Vec<&'static str> {
+    match encoder {
+        "h264_nvenc" => vec![
+            "-c:v", "h264_nvenc", "-preset", "p1", "-tune", "ull", "-rc", "vbr",
+            "-cq", "26", "-b:v", "4M", "-maxrate", "6M", "-bufsize", "8M",
+        ],
+        "h264_qsv" => vec![
+            "-c:v", "h264_qsv", "-preset", "veryfast", "-global_quality", "26",
+        ],
+        "h264_amf" => vec![
+            "-c:v", "h264_amf", "-usage", "ultralowlatency", "-quality", "speed",
+        ],
+        _ => vec![
+            "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency",
+            "-crf", "25", "-threads", "0",
+        ],
+    }
+}
+
+/// Offline proxy cache encoder arguments (quality-biased, still hardware-accelerated).
+fn offline_h264_args(encoder: &str) -> Vec<&'static str> {
+    match encoder {
+        "h264_nvenc" => vec![
+            "-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", "25", "-b:v", "0",
+        ],
+        "h264_qsv" => vec![
+            "-c:v", "h264_qsv", "-preset", "medium", "-global_quality", "25",
+        ],
+        "h264_amf" => vec![
+            "-c:v", "h264_amf", "-usage", "transcoding", "-quality", "balanced",
+        ],
+        _ => vec![
+            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "25",
+            "-profile:v", "high", "-level", "4.1", "-threads", "0",
+        ],
     }
 }
 
@@ -573,6 +833,8 @@ fn validate_proxy(path: &Path, ffprobe: &str) -> Result<()> {
 enum MediaKind {
     Source,
     Proxy,
+    /// Realtime fMP4 transcode starting at a given second.
+    Live { start_sec: f64 },
 }
 
 struct MediaRequest {
@@ -592,34 +854,51 @@ fn parse_request(raw: &str, token: &str) -> std::result::Result<MediaRequest, u1
     if !matches!(words[0], "GET" | "HEAD") {
         return Err(405);
     }
-    // Only one exact route and three known, unique query keys; never accept a disk path.
+    // Only two exact routes and a small known query-key set; never accept a disk path.
     let (path, query) = words[1].split_once('?').ok_or(403u16)?;
-    if path != "/media" || query.contains('#') {
+    let live = match path {
+        "/media" => false,
+        "/media/live" => true,
+        _ => return Err(403),
+    };
+    if query.contains('#') {
         return Err(403);
     }
     let url =
         reqwest::Url::parse(&format!("http://127.0.0.1/media?{query}")).map_err(|_| 403u16)?;
     let mut params = HashMap::new();
     for (name, value) in url.query_pairs() {
-        if !matches!(name.as_ref(), "video_id" | "kind" | "token")
-            || params
-                .insert(name.into_owned(), value.into_owned())
-                .is_some()
-        {
+        let allowed = if live {
+            matches!(name.as_ref(), "video_id" | "token" | "start" | "gen")
+        } else {
+            matches!(name.as_ref(), "video_id" | "kind" | "token")
+        };
+        if !allowed || params.insert(name.into_owned(), value.into_owned()).is_some() {
             return Err(403);
         }
     }
-    if params.len() != 3 || params.get("token").map(String::as_str) != Some(token) {
+    if params.get("token").map(String::as_str) != Some(token) {
         return Err(403);
     }
     let video_id = params
         .remove("video_id")
         .filter(|id| !id.is_empty() && id.len() <= 512)
         .ok_or(403u16)?;
-    let kind = match params.get("kind").map(String::as_str) {
-        Some("source") => MediaKind::Source,
-        Some("proxy") => MediaKind::Proxy,
-        _ => return Err(403),
+    let kind = if live {
+        let start = params
+            .get("start")
+            .and_then(|value| value.parse::<f64>().ok())
+            .unwrap_or(0.0);
+        if !start.is_finite() || start < 0.0 {
+            return Err(403);
+        }
+        MediaKind::Live { start_sec: start }
+    } else {
+        match params.get("kind").map(String::as_str) {
+            Some("source") => MediaKind::Source,
+            Some("proxy") => MediaKind::Proxy,
+            _ => return Err(403),
+        }
     };
     let mut range = None;
     let mut names = std::collections::HashSet::new();
@@ -748,6 +1027,279 @@ async fn reject(
     Ok(())
 }
 
+/// Removes this handler's live registration on drop — but only if preemption has
+/// not already installed a newer session.
+struct LiveRegistration {
+    server: Arc<MediaServer>,
+    generation: u64,
+}
+impl Drop for LiveRegistration {
+    fn drop(&mut self) {
+        let mut live = self.server.live.lock().unwrap_or_else(|e| e.into_inner());
+        if live
+            .as_ref()
+            .is_some_and(|session| session.generation == self.generation)
+        {
+            *live = None;
+        }
+    }
+}
+
+/// Tracks a live FFmpeg PID; the PID stays listed until this guard drops, which
+/// happens only after the handler has killed and reaped the child.
+struct LivePidGuard {
+    server: Arc<MediaServer>,
+    pid: Option<u32>,
+}
+impl LivePidGuard {
+    fn install(server: &Arc<MediaServer>, child: &Child) -> Self {
+        let pid = child.id();
+        if let Some(pid) = pid {
+            server
+                .live_pids
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+            .insert(pid);
+        }
+        Self {
+            server: server.clone(),
+            pid,
+        }
+    }
+}
+impl Drop for LivePidGuard {
+    fn drop(&mut self) {
+        if let Some(pid) = self.pid.take() {
+            self.server
+                .live_pids
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+            .remove(&pid);
+        }
+    }
+}
+
+impl MediaServer {
+    /// Tier 1: realtime segmented-MP4 streaming. A new request anywhere preempts
+    /// the previous FFmpeg within milliseconds; hardware encoders silently fall
+    /// back to libx264 when they fail on a specific input.
+    #[allow(clippy::too_many_lines)]
+    async fn serve_live(
+        self: &Arc<Self>,
+        mut stream: TcpStream,
+        video_id: String,
+        start_sec: f64,
+    ) -> Result<()> {
+        let server = self.clone();
+        let id = video_id.clone();
+        let lookup = tokio::task::spawn_blocking(move || -> Result<(String, String)> {
+            let record = server.record(&id)?;
+            ensure!(
+                Path::new(&record.file_path).is_file(),
+                "原视频不存在或已移动，无法启动实时兼容流"
+            );
+            let ffmpeg = server.binary(false)?;
+            Ok((record.file_path, ffmpeg))
+        })
+        .await
+        .context("实时流准备工作线程失败")?;
+        let (file_path, ffmpeg) = match lookup {
+            Ok(value) => value,
+            Err(error) => {
+                log_media_error(
+                    Some(&video_id),
+                    format!("实时流源视频不可用: {error:#}"),
+                );
+                reject(&mut stream, 404, false, "").await.ok();
+                return Ok(());
+            }
+        };
+
+        // Preempt any previous live stream and register this session.
+        let generation = self
+            .live_generation
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        let token = CancellationToken::new();
+        {
+            let mut live = self.live.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(previous) = live.take() {
+                previous.token.cancel();
+            }
+            *live = Some(LiveSession {
+                video_id: video_id.clone(),
+                start_sec,
+                generation,
+                token: token.clone(),
+            });
+        }
+        let _registration = LiveRegistration {
+            server: self.clone(),
+            generation,
+        };
+        let mut pid_guards: Vec<LivePidGuard> = Vec::new();
+        let shutdown = self.shutdown.clone();
+        let mut buffer = vec![0u8; 32 * 1024];
+
+        // Try the probed hardware encoder first, then libx264. Both attempts wait
+        // for real first bytes BEFORE any HTTP header is committed, stay responsive
+        // to preemption, and kill their child when cancelled or data-less.
+        let hw_encoder = self.hw_encoder();
+        let mut attempts: Vec<&str> = vec![hw_encoder.as_str()];
+        if hw_encoder != "libx264" {
+            attempts.push("libx264");
+        }
+        let mut child = None;
+        let mut stdout = None;
+        let mut first_len = 0usize;
+        for encoder in attempts {
+            let candidate = spawn_live_child(&ffmpeg, &file_path, start_sec, &encoder).await;
+            let mut candidate = match candidate {
+                Ok(candidate) => candidate,
+                Err(error) => {
+                    log_media_error(Some(&video_id), format!("启动实时转码失败 ({encoder}): {error:#}"));
+                    continue;
+                }
+            };
+            pid_guards.push(LivePidGuard::install(self, &candidate));
+            let Some(mut candidate_stdout) = candidate.stdout.take() else {
+                continue;
+            };
+            let read = tokio::select! {
+                biased;
+                _ = token.cancelled() => {
+                    let _ = candidate.start_kill();
+                    let _ = candidate.wait().await;
+                    return Ok(());
+                }
+                _ = shutdown.cancelled() => {
+                    let _ = candidate.start_kill();
+                    let _ = candidate.wait().await;
+                    return Ok(());
+                }
+                read = tokio::time::timeout(Duration::from_secs(5), candidate_stdout.read(&mut buffer)) => read,
+            };
+            match read {
+                Ok(Ok(len)) if len > 0 => {
+                    child = Some(candidate);
+                    stdout = Some(candidate_stdout);
+                    first_len = len;
+                    break;
+                }
+                _ => {
+                    // This encoder produced nothing for this input: kill and try next.
+                    let _ = candidate.start_kill();
+                    let _ = candidate.wait().await;
+                }
+            }
+        }
+        let (Some(mut child), Some(mut stdout)) = (child, stdout) else {
+            log_media_error(Some(&video_id), "实时转码未能产生任何数据".into());
+            reject(&mut stream, 500, false, "").await.ok();
+            return Ok(());
+        };
+
+        // Real data exists: commit the 200 chunked response, then stream fMP4 bytes.
+        let headers = "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nTransfer-Encoding: chunked\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\nCross-Origin-Resource-Policy: cross-origin\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n";
+        if stream.write_all(headers.as_bytes()).await.is_err() {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            return Ok(());
+        }
+
+        // Both the pipe read AND the socket write must stay interruptible: a paused
+        // player can fill the TCP buffer, so preemption has to cut through a blocked
+        // write instantly instead of waiting for the network to drain.
+        let mut pending: Option<usize> = Some(first_len);
+        loop {
+            let Some(len) = pending.take() else { break };
+            let write_result = tokio::select! {
+                biased;
+                _ = token.cancelled() => break,
+                _ = shutdown.cancelled() => break,
+                write_result = write_chunk(&mut stream, &buffer[..len]) => write_result,
+            };
+            if write_result.is_err() {
+                break;
+            }
+            let read = tokio::select! {
+                biased;
+                _ = token.cancelled() => break,
+                _ = shutdown.cancelled() => break,
+                read = stdout.read(&mut buffer) => read,
+            };
+            match read {
+                Ok(0) => break,
+                Ok(next) => pending = Some(next),
+                Err(_) => break,
+            }
+        }
+
+        // Finish the chunked body only when the stream ended naturally; every
+        // remaining socket write stays interruptible so preemption is never stuck
+        // behind a full TCP buffer of a paused player.
+        let _ = tokio::select! {
+            biased;
+            _ = token.cancelled() => {},
+            _ = shutdown.cancelled() => {},
+            _ = stream.write_all(b"0\r\n\r\n") => {},
+        };
+        let _ = child.start_kill();
+        let _ = child.wait().await;
+        Ok(())
+    }
+}
+
+async fn write_chunk(stream: &mut TcpStream, chunk: &[u8]) -> std::io::Result<()> {
+    stream.write_all(format!("{:x}\r\n", chunk.len()).as_bytes()).await?;
+    stream.write_all(chunk).await?;
+    stream.write_all(b"\r\n").await
+}
+
+fn live_child_command(
+    ffmpeg: &str,
+    file_path: &str,
+    start_sec: f64,
+    encoder: &str,
+) -> std::process::Command {
+    let mut command = ffmpeg_installer::hidden_command(ffmpeg);
+    // -ss before -i for millisecond-level keyframe jumps.
+    command
+        .args(["-v", "error", "-nostdin"])
+        .arg("-ss")
+        .arg(format!("{start_sec:.3}"))
+        .arg("-i")
+        .arg(file_path)
+        .args(["-map", "0:v:0", "-map", "0:a:0?", "-sn", "-dn"])
+        .arg("-vf")
+        .arg("scale=w='min(1280,iw)':h='min(720,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2,format=yuv420p");
+    let mut encoder_args = live_h264_args(encoder);
+    encoder_args.extend_from_slice(&["-g", "48", "-keyint_min", "48", "-sc_threshold", "0"]);
+    command.args(&encoder_args);
+    command
+        .args([
+            "-c:a", "aac", "-b:a", "128k", "-ac", "2", "-f", "mp4",
+            "-movflags", "frag_keyframe+empty_moov+default_base_moof",
+        ])
+        .arg("pipe:1");
+    command.stdout(Stdio::piped()).stderr(Stdio::null());
+    command
+}
+
+async fn spawn_live_child(
+    ffmpeg: &str,
+    file_path: &str,
+    start_sec: f64,
+    encoder: &str,
+) -> Result<Child> {
+    let command = live_child_command(ffmpeg, file_path, start_sec, encoder);
+    let child = tokio::process::Command::from(command)
+        .kill_on_drop(true)
+        .spawn()
+        .with_context(|| format!("无法启动实时转码 FFmpeg ({encoder})"))?;
+    Ok(child)
+}
+
 impl MediaServer {
     async fn serve_connection(self: Arc<Self>, mut stream: TcpStream) -> Result<()> {
         let mut headers = Vec::with_capacity(2048);
@@ -793,6 +1345,10 @@ impl MediaServer {
                 return Ok(());
             }
         };
+        if let MediaKind::Live { start_sec } = request.kind {
+            self.serve_live(stream, request.video_id, start_sec).await?;
+            return Ok(());
+        }
         let lookup = self.clone();
         let id = request.video_id.clone();
         let kind = request.kind;
@@ -806,6 +1362,8 @@ impl MediaServer {
                     MediaKind::Proxy => Ok(lookup
                         .valid_proxy(&record)?
                         .then(|| Self::proxy_path(&record))),
+                    // Live requests are served before this blocking lookup.
+                    MediaKind::Live { .. } => Ok(None),
                 }
             })
             .await?;
@@ -901,7 +1459,7 @@ impl MediaServer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use serde_json::{json, Value};
 
     struct TestDir(PathBuf);
     impl TestDir {
@@ -1234,6 +1792,172 @@ mod tests {
             .contains(".tmp.")));
         assert!(server.ensure_preview_proxy(&record.id).unwrap().proxy_ready);
         assert!(!server.has_active());
+        server.shutdown.cancel();
+    }
+
+    #[tokio::test]
+    async fn playback_info_classifies_three_tier_modes() {
+        let root = TestDir::new();
+        let store = Arc::new(AppStore::open(&root.0).unwrap());
+        let source = root.0.join("source.mp4");
+        fs::write(&source, b"placeholder").unwrap();
+        let record = fixture_record(&store, &root.0, Some(meta("h264", "yuv420p", "aac")));
+        let server = MediaServer::start(store.clone(), None).await.unwrap();
+        let native = server.get_video_playback_info(&record.id).unwrap();
+        assert_eq!(native.playback_mode, "native");
+        assert!(native.webview_compatible);
+        assert_eq!(native.stream_url, native.source_url);
+        assert!(native.live_url_template.contains("/media/live?"));
+        assert!(!native.live_url_template.contains("kind="));
+        assert!(!native.proxy_ready);
+        // 10-bit HEVC in MP4 goes straight to the realtime transcode (Tier 1).
+        let mutate = |key: &str, value: Value| {
+            let current = store.get_video(&record.id).unwrap().unwrap();
+            let mut value_json = serde_json::to_value(&current).unwrap();
+            value_json["meta"][key] = value;
+            let updated: VideoRecord = serde_json::from_value(value_json).unwrap();
+            store.upsert_video(&updated).unwrap();
+        };
+        mutate("codec", json!("hevc"));
+        mutate("pixFmt", json!("yuv420p10le"));
+        let live_class = server.get_video_playback_info(&record.id).unwrap();
+        assert_eq!(live_class.playback_mode, "live_transcode");
+        assert_eq!(live_class.stream_url, live_class.live_url_template);
+        // 8-bit HEVC inside MP4 gets the one-shot native probe instead of forced transcoding.
+        mutate("pixFmt", json!("yuv420p"));
+        let probe = server.get_video_playback_info(&record.id).unwrap();
+        assert_eq!(probe.playback_mode, "probe_native");
+        assert!(!probe.webview_compatible);
+        assert_eq!(probe.stream_url, probe.source_url);
+        assert!(["libx264", "h264_nvenc", "h264_qsv", "h264_amf"]
+            .contains(&probe.hw_encoder.as_str()));
+        server.shutdown.cancel();
+    }
+
+    #[tokio::test]
+    async fn live_stream_authorization_chunked_fmp4_and_instant_preemption() {
+        let root = TestDir::new();
+        let ffmpeg = frame_picker::resolve_binary("", "ffmpeg");
+        let source = root.0.join("source.mp4");
+        // 180 s so a live stream cannot finish before the preemption assertions run.
+        let status = frame_picker::hidden_cmd(&ffmpeg)
+            .args([
+                "-v", "error", "-nostdin", "-y", "-f", "lavfi",
+                "-i", "testsrc2=s=320x180:r=12", "-t", "180",
+                "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+                "-c:a", "aac",
+            ])
+            .arg(&source)
+            .status()
+            .expect("真实 FFmpeg 是实时流验收测试的必要依赖");
+        assert!(status.success());
+        let store = Arc::new(AppStore::open(&root.0).unwrap());
+        fixture_record(&store, &root.0, None);
+        let server = MediaServer::start(store, None).await.unwrap();
+        let base = format!("http://{}", server.address);
+        let token = server.session_token.clone();
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(20))
+            .build()
+            .unwrap();
+        // Security: token checks, no disk paths, bounded start seconds.
+        for url in [
+            format!("{base}/media/live?video_id=test-video"),
+            format!("{base}/media/live?video_id=test-video&token=wrong"),
+            format!("{base}/media/live?token={token}"),
+            format!("{base}/media/live?video_id=test-video&token={token}&path=C%3A%2FWindows%2Fwin.ini"),
+            format!("{base}/media/live?video_id=test-video&token={token}&start=-3"),
+            format!("{base}/media/live?video_id=test-video&token={token}&kind=source"),
+        ] {
+            assert_eq!(client.get(url).send().await.unwrap().status(), 403);
+        }
+        // Unknown video: no streaming, a clean 404.
+        assert_eq!(
+            client
+                .get(format!(
+                    "{base}/media/live?video_id=missing&token={token}&start=0"
+                ))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            404
+        );
+        // A valid live request returns a chunked fMP4 H.264/AAC stream.
+        let live = format!("{base}/media/live?video_id=test-video&token={token}&start=0&gen=1");
+        let mut response = client.get(&live).send().await.unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(response.headers()["content-type"], "video/mp4");
+        assert_eq!(response.headers()["transfer-encoding"], "chunked");
+        let mut head = Vec::new();
+        while let Some(chunk) = response.chunk().await.unwrap() {
+            head.extend_from_slice(&chunk);
+            if head.len() >= 200_000 {
+                break;
+            }
+        }
+        assert!(head.len() > 1_500, "live fMP4 head too small: {}", head.len());
+        assert_eq!(&head[4..8], b"ftyp");
+        assert!(head.windows(4).any(|w| w == b"moov"), "fMP4 must carry moov");
+        assert!(head.windows(4).any(|w| w == b"moof"), "fMP4 must be fragmented");
+        // Client disconnect: dropping the response reaps the FFmpeg child quickly.
+        drop(response);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !server.live_child_pids().is_empty() {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("客户端断开后 FFmpeg 应在 2 秒内被回收");
+
+        // A still-streaming live session must be preempted (killed + reaped) within
+        // one second of a new request arriving, for seeks and video switches alike.
+        let mut first = client
+            .get(format!(
+                "{base}/media/live?video_id=test-video&token={token}&start=0&gen=2"
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(first.status(), 200);
+        let _ = first.chunk().await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while server.live_child_pids().is_empty() {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("第一个实时流应启动 FFmpeg");
+        let first_pid = server.live_child_pids()[0];
+        let second = client
+            .get(format!(
+                "{base}/media/live?video_id=test-video&token={token}&start=60&gen=3"
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(second.status(), 200);
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if !server.live_child_pids().contains(&first_pid) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("旧 FFmpeg 应在 1 秒内被抢占终止");
+        drop(first);
+        drop(second);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !server.live_child_pids().is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("断开后实时流子进程应被回收");
+        assert!(!server.live_active());
         server.shutdown.cancel();
     }
 }

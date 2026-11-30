@@ -111,6 +111,8 @@ export interface ConcurrencySettings {
   maxVlmWorkers: number;
   maxRetries: number;
   retryBaseDelayMs: number;
+  requestCooldownMs: number;
+  requestJitterMs: number;
   autoRunDetailPass: boolean;
 }
 
@@ -443,7 +445,9 @@ export interface QueueTask {
 
 export interface BatchDeleteResult { deletedIds: string[]; skippedRunning: string[]; failed: [string,string][] }
 export interface PlaybackInfo {
-  streamUrl: string; sourceUrl: string; proxyReady: boolean; proxyGenerating: boolean;
+  streamUrl: string; sourceUrl: string; liveUrlTemplate: string;
+  playbackMode: "proxy" | "native" | "probe_native" | "live_transcode";
+  proxyReady: boolean; proxyGenerating: boolean; hwEncoder: string;
   codec: string; pixFmt: string; webviewCompatible: boolean; incompatReason: string | null;
 }
 export interface CoverUpdate { videoId: string; coverPath: string }
@@ -542,6 +546,7 @@ export interface ChatMessage {
   videoId: string;
   role: "user" | "assistant" | string;
   content: string;
+  reasoningContent?: string;
   citations: ChatCitation[];
   createdAt: string;
 }
