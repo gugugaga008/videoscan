@@ -8,7 +8,7 @@ use anyhow::{anyhow, bail, Result};
 use std::{
     collections::{HashMap, HashSet},
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Mutex,
     },
     time::{Duration, Instant},
@@ -54,7 +54,18 @@ impl Drop for DeletionReservations<'_> {
     }
 }
 
+pub struct QueueInstallGuard {
+    manager: Arc<QueueManager>,
+}
+impl Drop for QueueInstallGuard {
+    fn drop(&mut self) {
+        self.manager.installing.store(false, Ordering::SeqCst);
+        self.manager.notify.notify_one();
+    }
+}
+
 pub struct QueueManager {
+    installing: AtomicBool,
     pub store: Arc<AppStore>,
     active: Mutex<HashMap<String, ActiveTask>>,
     deleting: Mutex<HashSet<String>>,
@@ -74,6 +85,7 @@ impl QueueManager {
         store.recover_queue()?;
         let cfg = store.load_settings().concurrency;
         Ok(Arc::new(Self {
+            installing: AtomicBool::new(false),
             store,
             active: Mutex::new(HashMap::new()),
             deleting: Mutex::new(HashSet::new()),
@@ -93,10 +105,27 @@ impl QueueManager {
         *self.app.lock().unwrap() = Some(app);
         let manager = self.clone();
         tauri::async_runtime::spawn(async move {
+            let mut last_failure: Option<(String, Instant)> = None;
             loop {
                 // Register before scanning so an enqueue cannot be lost between scan and wait.
                 let wake = manager.notify.notified();
-                let _ = manager.dispatch();
+                if let Err(cause) = manager.dispatch() {
+                    let message = format!("队列派发失败: {cause:#}");
+                    if last_failure.as_ref().is_none_or(|(previous, at)| {
+                        previous != &message || at.elapsed() >= Duration::from_secs(30)
+                    }) {
+                        crate::runtime::log(crate::runtime::RuntimeLogEntry {
+                            module: "queue".into(),
+                            stage: "queue".into(),
+                            level: "error".into(),
+                            message: message.clone(),
+                            ..Default::default()
+                        });
+                        last_failure = Some((message, Instant::now()));
+                    }
+                } else {
+                    last_failure = None;
+                }
                 tokio::select! {_=wake=>{},_=tokio::time::sleep(std::time::Duration::from_millis(250))=>{}}
             }
         });
@@ -138,6 +167,15 @@ impl QueueManager {
             extract_active: self.extract_active.clone(),
             vlm_active: self.vlm_active.clone(),
         }
+    }
+    pub fn begin_install(self: &Arc<Self>) -> Result<QueueInstallGuard> {
+        let _transition = self.transitions.lock().unwrap();
+        if self.installing.swap(true, Ordering::SeqCst) {
+            bail!("另一安装操作正在进行");
+        }
+        Ok(QueueInstallGuard {
+            manager: self.clone(),
+        })
     }
     pub fn has_active(&self) -> bool {
         !self.active.lock().unwrap().is_empty()
@@ -309,6 +347,9 @@ impl QueueManager {
             bail!("未知任务类型");
         }
         let transition = self.transitions.lock().unwrap();
+        if self.installing.load(Ordering::SeqCst) {
+            bail!("正在准备安装更新，请稍后加入队列");
+        }
         if ids
             .iter()
             .any(|id| self.deleting.lock().unwrap().contains(id))
@@ -330,6 +371,9 @@ impl QueueManager {
     }
     pub fn control(&self, id: &str, action: &str) -> Result<QueueTask> {
         let transition = self.transitions.lock().unwrap();
+        if self.installing.load(Ordering::SeqCst) && matches!(action, "resume" | "retry") {
+            bail!("正在准备安装更新，暂不能恢复分析任务");
+        }
         let mut task = self
             .store
             .get_queue_task(id)?
@@ -396,6 +440,9 @@ impl QueueManager {
     }
     fn claim_tasks(&self) -> Result<Vec<(QueueTask, CancellationToken)>> {
         let transition = self.transitions.lock().unwrap();
+        if self.installing.load(Ordering::SeqCst) {
+            return Ok(Vec::new());
+        }
         let tasks = self.store.list_queue_tasks()?;
         let mut active = self.active.lock().unwrap();
         let active_videos: HashSet<_> = active.values().map(|task| task.video_id.clone()).collect();
@@ -495,12 +542,22 @@ impl QueueManager {
             manager.handle_progress(&id, &progress_state, event);
         };
         let retry_progress = on_progress.clone();
+        let retry_task = task.id.clone();
         let retry_video = video_id.clone();
         let retry_reporter: crate::runtime::RetryReporter = Arc::new(move |notice| {
             let (stage, progress) = {
                 let state = state.lock().unwrap();
                 (state.stage.clone(), state.progress as f32)
             };
+            crate::runtime::log(crate::runtime::RuntimeLogEntry {
+                module: "vision_client".into(),
+                stage: stage.clone(),
+                level: "warn".into(),
+                message: notice.message(),
+                video_id: Some(retry_video.clone()),
+                task_id: Some(retry_task.clone()),
+                ..Default::default()
+            });
             retry_progress(PipelineProgressEvent {
                 task_id: String::new(),
                 video_id: retry_video.clone(),
@@ -795,6 +852,20 @@ mod tests {
             b: ids.remove(0),
             _root: TestRoot(root),
         }
+    }
+    #[test]
+    fn installer_guard_blocks_new_claims_enqueue_and_resume_and_releases_on_failure() {
+        let f = fixture();
+        let task = f.manager.enqueue(&[f.a.clone()], "full").unwrap().remove(0);
+        let guard = f.manager.begin_install().unwrap();
+        assert!(f.manager.claim_tasks().unwrap().is_empty());
+        assert!(f.manager.enqueue(&[f.b.clone()], "full").is_err());
+        assert!(f.manager.begin_install().is_err());
+        f.manager.control(&task.id, "pause").unwrap();
+        assert!(f.manager.control(&task.id, "resume").is_err());
+        drop(guard);
+        f.manager.control(&task.id, "resume").unwrap();
+        assert_eq!(f.manager.claim_tasks().unwrap().len(), 1);
     }
     fn claim_a(f: &Fixture) -> (QueueTask, CancellationToken) {
         f.manager.enqueue(&[f.a.clone()], "full").unwrap();

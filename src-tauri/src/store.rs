@@ -62,6 +62,15 @@ impl AppStore {
             .lock()
             .map_err(|_| anyhow!("数据库锁已损坏，请重新启动应用"))
     }
+    /// Diagnostic SQL stays behind the store lock, so a data-directory switch cannot
+    /// invalidate a borrowed connection. The closure cannot leak that borrow.
+    pub(crate) fn with_connection<T>(
+        &self,
+        operation: impl FnOnce(&Connection) -> Result<T>,
+    ) -> Result<T> {
+        let inner = self.lock()?;
+        operation(inner.conn()?)
+    }
     pub fn data_dir(&self) -> PathBuf {
         self.inner
             .lock()
@@ -1090,6 +1099,26 @@ fn open_connection(path: &Path) -> Result<Connection> {
         CREATE TABLE IF NOT EXISTS video_tags(video_id TEXT NOT NULL,tag TEXT NOT NULL,source TEXT NOT NULL DEFAULT 'ai',PRIMARY KEY(video_id,tag),FOREIGN KEY(video_id) REFERENCES videos(id) ON DELETE CASCADE);
         CREATE TABLE IF NOT EXISTS task_queue(id TEXT PRIMARY KEY,video_id TEXT NOT NULL,project_id TEXT NOT NULL DEFAULT 'default',task_kind TEXT NOT NULL DEFAULT 'full',status TEXT NOT NULL DEFAULT 'queued',current_stage TEXT NOT NULL DEFAULT 'idle',progress REAL NOT NULL DEFAULT 0.0,position INTEGER NOT NULL DEFAULT 0,retry_count INTEGER NOT NULL DEFAULT 0,error_message TEXT,created_at TEXT NOT NULL,updated_at TEXT NOT NULL,FOREIGN KEY(video_id) REFERENCES videos(id) ON DELETE CASCADE);
         CREATE TABLE IF NOT EXISTS video_chats(id TEXT PRIMARY KEY,video_id TEXT NOT NULL,role TEXT NOT NULL,content TEXT NOT NULL,citations_json TEXT NOT NULL DEFAULT '[]',created_at TEXT NOT NULL,FOREIGN KEY(video_id) REFERENCES videos(id) ON DELETE CASCADE);
+        CREATE TABLE IF NOT EXISTS error_logs (
+            id TEXT PRIMARY KEY,
+            occurred_at TEXT NOT NULL,
+            category TEXT NOT NULL,
+            severity TEXT NOT NULL DEFAULT 'error',
+            stage TEXT NOT NULL DEFAULT '',
+            video_id TEXT,
+            video_name TEXT,
+            task_id TEXT,
+            provider_name TEXT,
+            model_name TEXT,
+            http_status INTEGER,
+            summary TEXT NOT NULL,
+            raw_error TEXT NOT NULL,
+            suggested_fix TEXT NOT NULL DEFAULT '',
+            action_target TEXT NOT NULL DEFAULT '',
+            context_json TEXT NOT NULL DEFAULT '{}'
+        );
+        CREATE INDEX IF NOT EXISTS idx_error_logs_time ON error_logs(occurred_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_error_logs_category ON error_logs(category);
     "#)?;
     for (column, ddl) in [
         ("project_id", "TEXT NOT NULL DEFAULT 'default'"),

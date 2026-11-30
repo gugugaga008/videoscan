@@ -50,6 +50,26 @@ pub struct TaskFailureNotice {
 }
 pub type DiagnosticReporter = Arc<dyn Fn(TaskFailureNotice) -> Option<String> + Send + Sync>;
 
+#[derive(Debug, Clone, Default)]
+pub struct RuntimeLogEntry {
+    pub module: String,
+    pub stage: String,
+    pub level: String,
+    pub message: String,
+    pub video_id: Option<String>,
+    pub task_id: Option<String>,
+    pub context: serde_json::Value,
+}
+pub type RuntimeLogSink = Arc<dyn Fn(RuntimeLogEntry) -> Option<String> + Send + Sync>;
+static LOG_SINK: std::sync::Mutex<Option<RuntimeLogSink>> = std::sync::Mutex::new(None);
+pub fn set_log_sink(sink: RuntimeLogSink) {
+    *LOG_SINK.lock().unwrap_or_else(|e| e.into_inner()) = Some(sink);
+}
+pub fn log(entry: RuntimeLogEntry) -> Option<String> {
+    let sink = LOG_SINK.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    sink.and_then(|sink| sink(entry))
+}
+
 tokio::task_local! {
     static CONTEXT: RuntimeContext;
     static FORCE_RESTART: bool;

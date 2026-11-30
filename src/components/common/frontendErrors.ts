@@ -47,7 +47,7 @@ const recentReports = new Map<string, { at: number; result: Promise<FrontendRepo
 export function reportFrontendFailure(stage: string, error: unknown, context: Record<string, unknown> = {}): Promise<FrontendReportResult> {
   const rawError = frontendErrorText(error);
   const summary = sanitizeFrontendError(error instanceof Error ? error.message : rawError.split("\n")[0]).slice(0, 500);
-  const key = `${stage}:${rawError}`;
+  const key = `${stage}:${context.videoId??""}:${rawError}`;
   const previous = recentReports.get(key);
   if (previous && Date.now() - previous.at < 5000) return previous.result;
   const result = (async (): Promise<FrontendReportResult> => {

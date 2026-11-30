@@ -1,3 +1,4 @@
+import { reportFrontendFailure } from "../common/frontendErrors";
 import { SafeImage } from "../common/SafeImage";
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { ArrowDown, ArrowRight, ExternalLink, Film, Pause, Play, Plus, Scissors } from "lucide-react";
@@ -111,7 +112,9 @@ export function TimelinePlayerMode({ active = true }: { active?: boolean }) {
     setMediaReady(false);
     setFallback(true);
     setMediaError(message);
-  }, []);
+    const cause=element?.error;
+    void reportFrontendFailure("player",new Error(`${message}${cause?` · MediaError ${cause.code}: ${cause.message}`:""} · videoWidth=${element?.videoWidth??0} videoHeight=${element?.videoHeight??0}`),{videoId:video.id,codec:video.meta?.codec,pixFmt:video.meta?.pixFmt,playerFallback:true});
+  }, [video.id,video.meta?.codec,video.meta?.pixFmt]);
 
   useEffect(() => {
     let disposed = false;

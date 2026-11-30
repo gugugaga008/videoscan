@@ -324,15 +324,32 @@ pub async fn install<F: Fn(InstallProgress) + Send + Sync>(
         Ok(())
     }
     .await;
-    let _ = fs::remove_dir_all(&staging);
+    if let Err(cause) = fs::remove_dir_all(&staging) {
+        if cause.kind() != std::io::ErrorKind::NotFound {
+            crate::runtime::log(crate::runtime::RuntimeLogEntry {
+                module: "ffmpeg_installer".into(),
+                stage: "install".into(),
+                level: "warn".into(),
+                message: format!("清理 FFmpeg 安装暂存目录失败: {cause:#}"),
+                ..Default::default()
+            });
+        }
+    }
     if let Err(ref e) = result {
+        crate::runtime::log(crate::runtime::RuntimeLogEntry {
+            module: "ffmpeg_installer".into(),
+            stage: "install".into(),
+            level: "error".into(),
+            message: format!("{e:#}"),
+            ..Default::default()
+        });
         on_progress(InstallProgress {
             stage: "error".into(),
             downloaded_bytes: 0,
             total_bytes: 0,
             percent: 0.0,
             speed_bps: 0.0,
-            message: e.to_string(),
+            message: format!("{e:#}"),
         });
     }
     result

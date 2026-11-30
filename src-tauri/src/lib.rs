@@ -2,6 +2,7 @@ pub mod ask_video;
 pub mod bitmap_font;
 pub mod clip_exporter;
 pub mod cover_worker;
+pub mod diagnostics;
 pub mod ffmpeg_installer;
 pub mod frame_picker;
 pub mod media_server;
@@ -10,6 +11,7 @@ pub mod pipeline;
 pub mod queue_manager;
 pub mod runtime;
 pub mod store;
+pub mod updater;
 pub mod vision_client;
 
 #[cfg(not(test))]
@@ -17,11 +19,13 @@ mod desktop {
     use crate::{
         ask_video, clip_exporter,
         cover_worker::CoverWorker,
+        diagnostics::{Diagnostics, ErrorAnalysisReport, ErrorContext, ErrorLogItem},
         ffmpeg_installer, frame_picker,
         media_server::{MediaServer, PlaybackInfo},
         models::*,
         queue_manager::QueueManager,
         store::{render_markdown_report, AppStore},
+        updater::{UpdateCheckResult, UpdaterManager},
         vision_client,
     };
     use anyhow::{anyhow, Result};
@@ -37,10 +41,31 @@ mod desktop {
         pub queue: Arc<QueueManager>,
         pub covers: Arc<CoverWorker>,
         pub media: Arc<MediaServer>,
+        pub diagnostics: Arc<Diagnostics>,
+        pub updater: Arc<UpdaterManager>,
     }
     type Cmd<T> = std::result::Result<T, String>;
+    fn diagnostic_result(result: Result<ErrorLogItem>) -> Option<String> {
+        match result {
+            Ok(item) => Some(item.id),
+            Err(cause) => {
+                eprintln!(
+                    "诊断记录写入失败: {}",
+                    crate::diagnostics::sanitize_secrets(&format!("{cause:#}"))
+                );
+                None
+            }
+        }
+    }
     fn error(e: impl std::fmt::Display) -> String {
-        format!("{e:#}")
+        crate::runtime::log(crate::runtime::RuntimeLogEntry {
+            module: "ipc".into(),
+            stage: "ui".into(),
+            level: "error".into(),
+            message: format!("{e:#}"),
+            ..Default::default()
+        });
+        crate::diagnostics::sanitize_secrets(&format!("{e:#}"))
     }
     fn video(store: &AppStore, id: &str) -> Result<VideoRecord> {
         store
@@ -53,11 +78,167 @@ mod desktop {
         Ok(record)
     }
     fn idle(state: &AppState) -> Cmd<()> {
-        if state.queue.has_active() || state.covers.has_active() || state.media.has_active() {
+        if state.queue.has_active()
+            || state.covers.has_active()
+            || state.media.has_active()
+            || state.updater.has_active()
+        {
             Err("请先暂停或完成运行中的任务".into())
         } else {
             Ok(())
         }
+    }
+
+    #[tauri::command]
+    async fn get_error_analysis(
+        state: State<'_, AppState>,
+        days: Option<u32>,
+        limit: Option<usize>,
+    ) -> Cmd<ErrorAnalysisReport> {
+        let diagnostics = state.diagnostics.clone();
+        tauri::async_runtime::spawn_blocking(move || diagnostics.get_error_analysis(days, limit))
+            .await
+            .map_err(error)?
+            .map_err(error)
+    }
+    #[tauri::command]
+    async fn get_error(state: State<'_, AppState>, error_id: String) -> Cmd<Option<ErrorLogItem>> {
+        let diagnostics = state.diagnostics.clone();
+        tauri::async_runtime::spawn_blocking(move || diagnostics.get_error(&error_id))
+            .await
+            .map_err(error)?
+            .map_err(error)
+    }
+    #[tauri::command]
+    async fn clear_error_logs(state: State<'_, AppState>) -> Cmd<usize> {
+        let diagnostics = state.diagnostics.clone();
+        tauri::async_runtime::spawn_blocking(move || diagnostics.clear_error_logs())
+            .await
+            .map_err(error)?
+            .map_err(error)
+    }
+    #[tauri::command]
+    async fn report_frontend_error(
+        state: State<'_, AppState>,
+        stage: String,
+        summary: String,
+        raw_error: String,
+        context_json: Option<String>,
+    ) -> Cmd<()> {
+        let diagnostics = state.diagnostics.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            let context_json = context_json.unwrap_or_else(|| "{}".into());
+            let context: serde_json::Value =
+                serde_json::from_str(&context_json).unwrap_or_default();
+            diagnostics.record(ErrorContext {
+                video_id: context
+                    .get("videoId")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned),
+                task_id: context
+                    .get("taskId")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned),
+                module: "frontend".into(),
+                stage,
+                summary,
+                raw_error,
+                context_json,
+                ..Default::default()
+            })
+        })
+        .await
+        .map_err(error)?
+        .map_err(error)?;
+        Ok(())
+    }
+    #[tauri::command]
+    async fn export_diagnostic_report(
+        state: State<'_, AppState>,
+        dest_zip_path: String,
+        days: u32,
+    ) -> Cmd<String> {
+        let diagnostics = state.diagnostics.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            diagnostics.export_diagnostic_report(Path::new(&dest_zip_path), days)
+        })
+        .await
+        .map_err(error)?
+        .map_err(error)
+    }
+    #[tauri::command]
+    async fn check_app_update(
+        app: AppHandle,
+        state: State<'_, AppState>,
+        mirror_mode: Option<String>,
+        custom_url: Option<String>,
+    ) -> Cmd<UpdateCheckResult> {
+        let result = state
+            .updater
+            .check(mirror_mode, custom_url)
+            .await
+            .map_err(error)?;
+        app.emit("app-update-checked", &result).map_err(error)?;
+        Ok(result)
+    }
+    #[tauri::command]
+    async fn download_app_update(
+        state: State<'_, AppState>,
+        download_url: String,
+        version: String,
+        expected_sha256: Option<String>,
+    ) -> Cmd<String> {
+        state
+            .updater
+            .download(download_url, version, expected_sha256)
+            .await
+            .map_err(error)
+    }
+    #[tauri::command]
+    fn cancel_app_update_download(state: State<AppState>) -> Cmd<()> {
+        state.updater.cancel_download();
+        Ok(())
+    }
+    #[tauri::command]
+    async fn install_downloaded_update(
+        app: AppHandle,
+        state: State<'_, AppState>,
+        installer_path: String,
+        silent: bool,
+        pause_running_tasks: bool,
+    ) -> Cmd<()> {
+        // Reserve dispatch for the full async verification interval; no scheduler or IPC
+        // enqueue may start a newly-paid request between the idle check and process exit.
+        let _install_guard = state.queue.begin_install().map_err(error)?;
+        if pause_running_tasks {
+            for task in state
+                .store
+                .list_queue_tasks()
+                .map_err(error)?
+                .into_iter()
+                .filter(|t| matches!(t.status.as_str(), "queued" | "running"))
+            {
+                state.queue.control(&task.id, "pause").map_err(error)?;
+            }
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+            while state.queue.has_active() {
+                if tokio::time::Instant::now() >= deadline {
+                    return Err("分析任务尚未完全停止，已保留当前程序，请稍后再安装".into());
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            }
+        }
+        if state.queue.has_active() {
+            return Err("仍有运行任务，请确认暂停后再安装更新".into());
+        }
+        let installer = state
+            .updater
+            .prepare_install(&installer_path)
+            .await
+            .map_err(error)?;
+        installer.spawn_installer(silent).map_err(error)?;
+        app.exit(0);
+        Ok(())
     }
 
     #[tauri::command]
@@ -728,7 +909,65 @@ mod desktop {
                             .unwrap_or_else(|_| PathBuf::from(".videoscan_data"))
                     });
                 let store = Arc::new(AppStore::from_bootstrap(&root)?);
+                let diagnostics = Diagnostics::new(store.clone(), Some(app.handle().clone()));
+                let sink = Arc::downgrade(&diagnostics);
+                crate::runtime::set_log_sink(Arc::new(move |entry| {
+                    let diagnostics = sink.upgrade()?;
+                    if matches!(entry.level.as_str(), "error" | "warn" | "fatal") {
+                        diagnostic_result(diagnostics.record(ErrorContext {
+                            module: entry.module,
+                            level: entry.level,
+                            stage: entry.stage,
+                            raw_error: entry.message,
+                            video_id: entry.video_id,
+                            task_id: entry.task_id,
+                            context: entry.context,
+                            ..Default::default()
+                        }))
+                    } else {
+                        if let Err(cause) = diagnostics.record_message(
+                            &entry.module,
+                            &entry.level,
+                            &entry.message,
+                            Some(entry.context),
+                        ) {
+                            eprintln!(
+                                "运行日志写入失败: {}",
+                                crate::diagnostics::sanitize_secrets(&format!("{cause:#}"))
+                            );
+                        }
+                        None
+                    }
+                }));
                 let queue = QueueManager::new(store.clone())?;
+                let task_diagnostics = Arc::downgrade(&diagnostics);
+                let task_store = store.clone();
+                queue.set_diagnostic_reporter(Arc::new(move |notice| {
+                    let diagnostics = task_diagnostics.upgrade()?;
+                    let record = task_store.get_video(&notice.video_id).ok().flatten();
+                    let route = task_store.resolve_stage_route(&notice.stage).ok();
+                    diagnostic_result(diagnostics.record(ErrorContext {
+                        module: "queue".into(),
+                        stage: notice.stage,
+                        raw_error: notice.raw_error,
+                        video_id: Some(notice.video_id),
+                        task_id: Some(notice.task_id),
+                        video_name: record.map(|v| v.filename),
+                        provider_name: route.as_ref().map(|r| r.provider.name.clone()),
+                        model_name: route.map(|r| r.endpoint.model),
+                        ..Default::default()
+                    }))
+                }));
+                let updater = UpdaterManager::new(store.clone(), Some(app.handle().clone()));
+                updater.set_error_callback(Some(Arc::new(|message| {
+                    crate::runtime::log(crate::runtime::RuntimeLogEntry {
+                        module: "updater".into(),
+                        stage: "updater".into(),
+                        level: "error".into(),
+                        message,
+                        ..Default::default()
+                    });
+                })));
                 let media = tauri::async_runtime::block_on(MediaServer::start(
                     store.clone(),
                     Some(app.handle().clone()),
@@ -745,7 +984,15 @@ mod desktop {
                     queue: queue.clone(),
                     covers,
                     media,
+                    diagnostics: diagnostics.clone(),
+                    updater: updater.clone(),
                 });
+                let _ = diagnostics.record_message(
+                    "app",
+                    "info",
+                    &format!("VideoScan {} 已启动", env!("CARGO_PKG_VERSION")),
+                    None,
+                );
                 use tauri::{
                     menu::{Menu, MenuItem},
                     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
@@ -806,6 +1053,15 @@ mod desktop {
             })
             .invoke_handler(tauri::generate_handler![
                 get_tool_status,
+                get_error_analysis,
+                get_error,
+                clear_error_logs,
+                report_frontend_error,
+                export_diagnostic_report,
+                check_app_update,
+                download_app_update,
+                cancel_app_update_download,
+                install_downloaded_update,
                 get_app_version,
                 backfill_missing_covers,
                 get_video_playback_info,

@@ -63,8 +63,12 @@ impl CoverWorker {
                             let _ = updates.send(update);
                         }
                         Ok(Ok(None)) => {}
-                        Ok(Err(error)) => eprintln!("封面后台生成失败 [{id}]: {error:#}"),
-                        Err(error) => eprintln!("封面后台任务失败 [{id}]: {error:#}"),
+                        Ok(Err(error)) => {
+                            log_cover_error(Some(&id), format!("封面后台生成失败: {error:#}"))
+                        }
+                        Err(error) => {
+                            log_cover_error(Some(&id), format!("封面后台任务失败: {error:#}"))
+                        }
                     }
                 }
             });
@@ -223,6 +227,17 @@ fn generate_one(store: &AppStore, id: &str) -> Result<Option<CoverUpdate>> {
     }))
 }
 
+fn log_cover_error(video_id: Option<&str>, message: String) {
+    crate::runtime::log(crate::runtime::RuntimeLogEntry {
+        module: "cover_worker".into(),
+        stage: "extract".into(),
+        level: "warn".into(),
+        message,
+        video_id: video_id.map(str::to_owned),
+        ..Default::default()
+    });
+}
+
 fn emit_batch(store: &AppStore, app: Option<&AppHandle>, batch: &mut Vec<CoverUpdate>) {
     if batch.is_empty() {
         return;
@@ -235,7 +250,7 @@ fn emit_batch(store: &AppStore, app: Option<&AppHandle>, batch: &mut Vec<CoverUp
             }
             Ok(None) => false,
             Err(error) => {
-                eprintln!("封面更新校验失败: {error:#}");
+                log_cover_error(None, format!("封面更新校验失败: {error:#}"));
                 false
             }
         })
@@ -243,7 +258,7 @@ fn emit_batch(store: &AppStore, app: Option<&AppHandle>, batch: &mut Vec<CoverUp
     if !updates.is_empty() {
         if let Some(app) = app {
             if let Err(error) = app.emit("covers-updated", updates) {
-                eprintln!("封面事件发送失败: {error:#}");
+                log_cover_error(None, format!("封面事件发送失败: {error:#}"));
             }
         }
     }

@@ -142,7 +142,19 @@ export interface PromptPreset {
   mergeUserPrompt: string;
 }
 
+export interface UpdaterSettings {
+  autoCheckOnStartup:boolean; mirrorMode:string; repo:string; customManifestUrl:string; silentInstall:boolean;
+}
+export interface ErrorLogItem {
+  id:string;occurredAt:string;category:string;severity:string;stage:string;videoId:string|null;videoName:string|null;taskId:string|null;providerName:string|null;modelName:string|null;httpStatus:number|null;summary:string;rawError:string;suggestedFix:string;actionTarget:string;
+}
+export interface ErrorCategoryStat { category:string;label:string;count:number;latestAt:string;topSuggestion:string;actionTarget:string }
+export interface ErrorAnalysisReport {totalErrors:number;windowDays:number;healthLevel:string;headline:string;categories:ErrorCategoryStat[];recentErrors:ErrorLogItem[]}
+export interface UpdateCheckResult {currentVersion:string;latestVersion:string;hasUpdate:boolean;pubDate:string|null;releaseNotes:string;downloadUrl:string;mirrorUrl:string;sha256:string|null;sizeBytes:number|null;downloadedPath:string|null}
+export interface UpdateDownloadProgress {stage:string;downloadedBytes:number;totalBytes:number;percent:number;speedBps:number;message:string}
+
 export interface AppSettings {
+  updater:UpdaterSettings;
   workspaceDir: string;
   ffmpegPath: string;
   ffprobePath: string;

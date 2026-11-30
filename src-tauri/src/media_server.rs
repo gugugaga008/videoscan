@@ -4,6 +4,17 @@ use crate::{
     models::{VideoMeta, VideoRecord},
     store::AppStore,
 };
+fn log_media_error(video_id: Option<&str>, message: String) {
+    crate::runtime::log(crate::runtime::RuntimeLogEntry {
+        module: "media_server".into(),
+        stage: "playback".into(),
+        level: "error".into(),
+        message,
+        video_id: video_id.map(str::to_owned),
+        ..Default::default()
+    });
+}
+
 use anyhow::{anyhow, ensure, Context, Result};
 use serde::Serialize;
 use std::{
@@ -133,7 +144,7 @@ impl MediaServer {
                 let (stream, peer) = match incoming {
                     Ok(incoming) => incoming,
                     Err(error) => {
-                        eprintln!("本地视频流连接失败: {error:#}");
+                        log_media_error(None, format!("本地视频流连接失败: {error:#}"));
                         continue;
                     }
                 };
@@ -358,6 +369,7 @@ impl MediaServer {
                 match result {
                     Ok(()) => server.emit_proxy(&id, 100.0, "ready", "兼容预览流已就绪"),
                     Err(error) => {
+                        log_media_error(Some(&id), format!("预览转码失败：{error:#}"));
                         server.emit_proxy(&id, 0.0, "error", &format!("预览转码失败：{error:#}"))
                     }
                 }
@@ -378,7 +390,7 @@ impl MediaServer {
                     message: message.to_owned(),
                 },
             ) {
-                eprintln!("预览代理事件发送失败: {error:#}");
+                log_media_error(Some(video_id), format!("预览代理事件发送失败: {error:#}"));
             }
         }
     }
@@ -410,7 +422,10 @@ impl MediaServer {
             fn drop(&mut self) {
                 if let Err(error) = fs::remove_file(&self.0) {
                     if error.kind() != std::io::ErrorKind::NotFound {
-                        eprintln!("清理预览代理临时文件失败 [{}]: {error:#}", self.0.display());
+                        log_media_error(
+                            None,
+                            format!("清理预览代理临时文件失败 [{}]: {error:#}", self.0.display()),
+                        );
                     }
                 }
             }

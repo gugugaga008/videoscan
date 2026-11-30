@@ -5,6 +5,7 @@ import { open, save } from "@tauri-apps/plugin-dialog";
 import { openPath } from "@tauri-apps/plugin-opener";
 import { translate as t } from "./i18n";
 import type {
+  ErrorAnalysisReport, ErrorLogItem, UpdateCheckResult, UpdateDownloadProgress,
   BatchDeleteResult, PlaybackInfo, CoverUpdate, PreviewProxyProgress,
   AppSettings, ChatMessage, CleanupResult, ConnectionTestResult, DetailSegment,
   ExportedClip, FfmpegInstallProgress, FfmpegMirror, GlobalSearchResult, ImportResult,
@@ -15,6 +16,18 @@ import type {
 } from "./types";
 
 export const api = {
+  getErrorAnalysis:(days=7,limit=50)=>invoke<ErrorAnalysisReport>("get_error_analysis",{days,limit}),
+  getError:(errorId:string)=>invoke<ErrorLogItem|null>("get_error",{errorId}),
+  clearErrorLogs:()=>invoke<number>("clear_error_logs"),
+  exportDiagnosticReport:(destZipPath:string,days:number)=>invoke<string>("export_diagnostic_report",{destZipPath,days}),
+  checkAppUpdate:(mirrorMode?:string,customUrl?:string)=>invoke<UpdateCheckResult>("check_app_update",{mirrorMode:mirrorMode??null,customUrl:customUrl??null}),
+  downloadAppUpdate:(downloadUrl:string,version:string,expectedSha256?:string|null)=>invoke<string>("download_app_update",{downloadUrl,version,expectedSha256:expectedSha256??null}),
+  cancelAppUpdateDownload:()=>invoke<void>("cancel_app_update_download"),
+  installDownloadedUpdate:(installerPath:string,silent:boolean,pauseRunningTasks:boolean)=>invoke<void>("install_downloaded_update",{installerPath,silent,pauseRunningTasks}),
+  onDiagnosticsUpdated:(callback:()=>void):Promise<UnlistenFn>=>listen("diagnostics-updated",callback),
+  onUpdateProgress:(callback:(progress:UpdateDownloadProgress)=>void):Promise<UnlistenFn>=>listen<UpdateDownloadProgress>("app-update-progress",event=>callback(event.payload)),
+  onUpdateChecked:(callback:(result:UpdateCheckResult)=>void):Promise<UnlistenFn>=>listen<UpdateCheckResult>("app-update-checked",event=>callback(event.payload)),
+
   reportFrontendError: (stage: string, summary: string, rawError: string, contextJson?: string) =>
     invoke<void>("report_frontend_error", { stage, summary, rawError, contextJson: contextJson ?? null }),
   getAppVersion: () => invoke<string>("get_app_version"),

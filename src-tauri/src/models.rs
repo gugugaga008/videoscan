@@ -436,6 +436,7 @@ pub struct AppSettings {
     pub auto_run_detail_pass: bool,
     /// Max overview contact sheets sent per VLM request (0 = send all at once)
     pub max_overview_sheets_per_call: usize,
+    pub updater: crate::updater::UpdaterSettings,
     pub appearance: AppearanceSettings,
     pub concurrency: ConcurrencySettings,
     pub storage: StorageSettings,
@@ -461,6 +462,7 @@ impl Default for AppSettings {
             prompts: PromptConfig::default(),
             auto_run_detail_pass: true,
             max_overview_sheets_per_call: 0,
+            updater: crate::updater::UpdaterSettings::default(),
             appearance: AppearanceSettings::default(),
             concurrency: ConcurrencySettings::default(),
             storage: StorageSettings::default(),

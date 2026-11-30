@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { CircleHelp, Maximize, Minimize, Minus, Moon, Search, Sun, Monitor, X } from "lucide-react";
+import { Settings2, CircleHelp, Maximize, Minimize, Minus, Moon, Search, Sun, Monitor, X } from "lucide-react";
 import { api } from "../../api";
 import { useI18n } from "../../i18n";
 import type { AppearanceSettings } from "../../types";
@@ -10,10 +10,10 @@ import { errorText } from "./UI";
 
 interface Props {
   breadcrumb: string[]; running: number; appearance: AppearanceSettings;
-  onSearch: () => void; onQueue: () => void; onGuide: () => void;
+  onSearch: () => void; onQueue: () => void; onGuide: () => void; onUpdater?:()=>void;hasUpdate?:boolean;
   onAppearance: (next: Partial<AppearanceSettings>) => void; onNotify: (message: string) => void;
 }
-export function Titlebar({ breadcrumb, running, appearance, onSearch, onQueue, onGuide, onAppearance, onNotify }: Props) {
+export function Titlebar({ hasUpdate,onUpdater, breadcrumb, running, appearance, onSearch, onQueue, onGuide, onAppearance, onNotify }: Props) {
   const { t, language } = useI18n();
   const [maximized, setMaximized] = useState(false);
   useEffect(() => {
@@ -44,6 +44,7 @@ export function Titlebar({ breadcrumb, running, appearance, onSearch, onQueue, o
       <button className="btn btn-sm quick-language" onClick={() => onAppearance({ language: language === "zh-CN" ? "en-US" : "zh-CN" })}>{t("title.language")}</button>
       <button className="btn btn-sm quick-theme" onClick={() => onAppearance({ theme: theme === "dark" ? "light" : theme === "light" ? "system" : "dark" })} title={t(`theme.${theme}`)}><ThemeIcon size={13}/><span>{t(`theme.${theme}Short`)}</span></button>
       <button className="btn btn-sm btn-soft quick-guide" onClick={onGuide}><CircleHelp size={13}/><span>{t("title.guide")}</span></button>
+      {onUpdater&&<button className="btn btn-sm quick-update" onClick={onUpdater} title={t("title.updater")} aria-label={t("title.updater")}><Settings2 size={14}/>{hasUpdate&&<span className="update-dot"/>}</button>}
       <div className="win-controls"><button className="win-btn" onClick={() => control("minimize")} aria-label={t("title.minimize")}><Minus size={14}/></button><button className="win-btn" onClick={() => control("maximize")} aria-label={t("title.maximize")}>{maximized ? <Minimize size={13}/> : <Maximize size={13}/>}</button><button className="win-btn close" onClick={() => control("close")} aria-label={t("title.close")}><X size={16}/></button></div>
     </div>
   </header>;

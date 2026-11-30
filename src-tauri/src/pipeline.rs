@@ -431,8 +431,29 @@ fn failure<F>(
     }
     .into();
     record.error_message = Some(format!("{error:#}"));
-    // Never clear extraction/overview/details/enriched on failure or cancellation.
-    let _ = persist(store, record);
+    // Never clear paid results on failure; a checkpoint-write error must remain visible too.
+    if runtime::current().is_none() {
+        runtime::log(runtime::RuntimeLogEntry {
+            module: "pipeline".into(),
+            stage: stage.into(),
+            level: "error".into(),
+            message: format!("{error:#}"),
+            video_id: Some(record.id.clone()),
+            ..Default::default()
+        });
+    }
+    if let Err(persist_error) = persist(store, record) {
+        let message = format!("原始错误: {error:#}; 保存失败断点时发生错误: {persist_error:#}");
+        runtime::log(runtime::RuntimeLogEntry {
+            module: "pipeline".into(),
+            stage: stage.into(),
+            level: "error".into(),
+            message: message.clone(),
+            video_id: Some(record.id.clone()),
+            ..Default::default()
+        });
+        emit_progress(callback, &record.id, stage, 0.0, &message, "error");
+    }
     emit_progress(
         callback,
         &record.id,

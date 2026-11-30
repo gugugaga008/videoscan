@@ -1,7 +1,8 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
+import { api } from "../../api";
 import { ArrowUpRight, Copy, RotateCcw } from "lucide-react";
 import { useI18n } from "../../i18n";
-import { videoTitle, type AppSettings, type PipelineProgressEvent, type ProviderConfig, type QueueTask, type VideoRecord } from "../../types";
+import { videoTitle, type ErrorLogItem, type AppSettings, type PipelineProgressEvent, type ProviderConfig, type QueueTask, type VideoRecord } from "../../types";
 import { Modal } from "../common/Modal";
 import { Spinner } from "../common/UI";
 import { frontendErrorText, sanitizeFrontendError } from "../common/frontendErrors";
@@ -14,20 +15,22 @@ interface Props {
   onClose: () => void; onNavigate: (target: string) => void; onNotify: (message: string) => void;
 }
 export function QueueErrorDetails({ task, video, settings, providers, events, busy, onRetry, onClose, onNavigate, onNotify }: Props) {
-  const { t } = useI18n();
+  const { t,language } = useI18n();
   const [copyError, setCopyError] = useState("");
+  const [record,setRecord]=useState<ErrorLogItem|null>(null),[loadError,setLoadError]=useState("");
+  useEffect(()=>{let disposed=false;setRecord(null);setLoadError("");if(task.errorId)void api.getError(task.errorId).then(item=>{if(!disposed)setRecord(item);}).catch(error=>{if(!disposed)setLoadError(frontendErrorText(error));});return()=>{disposed=true;};},[task.errorId]);
   const latestError = [...events].reverse().find(event => event.level === "error");
-  const stage = latestError?.stage || task.currentStage;
-  const raw = sanitizeFrontendError(task.errorMessage || latestError?.message || task.lastStatusNote || t("queue.noErrorReason"));
+  const stage = record?.stage || latestError?.stage || task.currentStage;
+  const raw = sanitizeFrontendError(record?.rawError || task.errorMessage || latestError?.message || task.lastStatusNote || t("queue.noErrorReason"));
   const diagnosis = diagnoseTaskError(raw, task.errorCategory);
   const route = processingPhase(stage) === 4 ? settings.modelRouting.merge : processingPhase(stage) === 3 ? settings.modelRouting.detail : settings.modelRouting.overview;
   const provider = providers.find(item => item.id === route.providerId);
-  const currentRoute = processingPhase(stage) > 1;
-  const providerName = (currentRoute ? provider?.name : null) || t("queue.notApplicable");
-  const modelName = (currentRoute ? route.model : null) || t("queue.notApplicable");
-  const actionTarget = diagnosis.actionTarget;
-  const suggestion = t(diagnosis.suggestionKey);
-  const httpStatus = diagnosis.httpStatus;
+  const currentRoute = !record && processingPhase(stage) > 1;
+  const providerName = record?.providerName || (currentRoute ? provider?.name : null) || t("queue.notApplicable");
+  const modelName = record?.modelName || (currentRoute ? route.model : null) || t("queue.notApplicable");
+  const actionTarget = record?.actionTarget || diagnosis.actionTarget;
+  const suggestion = (language==="zh-CN"?record?.suggestedFix:null) || t(diagnosis.suggestionKey);
+  const httpStatus = record?.httpStatus || diagnosis.httpStatus;
   const navigate = (target: string) => { onClose(); onNavigate(target); };
   const copy = async () => {
     const content = [
@@ -51,6 +54,6 @@ export function QueueErrorDetails({ task, video, settings, providers, events, bu
     </dl>
     <div className="queue-error-suggestion"><strong>{t("queue.suggestedFix")}</strong><p>{suggestion}</p><div className="actions"><button className="btn btn-sm btn-soft" onClick={() => navigate(actionTarget)}><ArrowUpRight size={13}/>{t("queue.openFixSettings")}</button><button className="text-btn" onClick={() => navigate(`settings:diagnostics${task.errorId ? `?errorId=${encodeURIComponent(task.errorId)}` : ""}`)}>{t("queue.openDiagnostics")}</button></div></div>
     <h3 className="queue-raw-heading">{t("queue.fullError")}</h3><pre className="queue-raw-error">{raw}</pre>
-    {copyError && <p className="danger-text">{copyError}</p>}
+    {loadError&&<p className="danger-text">{loadError}</p>}{copyError && <p className="danger-text">{copyError}</p>}
   </Modal>;
 }
