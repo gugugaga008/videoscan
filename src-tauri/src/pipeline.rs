@@ -36,6 +36,7 @@ fn emit_progress<F>(
     F: Fn(PipelineProgressEvent) + Send + Sync,
 {
     callback(PipelineProgressEvent {
+        task_id: String::new(), preview_frame_path: None, active_segment: None, stream_chunk: None,
         video_id: video_id.to_string(),
         stage: stage.to_string(),
         progress: progress.clamp(0.0, 1.0),
@@ -227,6 +228,7 @@ fn parse_overview_json(
         });
 
         OverviewResult {
+            rendered_prompt: String::new(), rendered_system_prompt: String::new(), estimated_cost_rmb: 0.0,
             title,
             overall_summary,
             tags,
@@ -240,6 +242,7 @@ fn parse_overview_json(
         }
     } else {
         OverviewResult {
+            rendered_prompt: String::new(), rendered_system_prompt: String::new(), estimated_cost_rmb: 0.0,
             title: fallback_title.to_string(),
             overall_summary: raw.trim().to_string(),
             tags: Vec::new(),
@@ -511,6 +514,7 @@ where
             "warn",
         );
         rec.enriched = Some(EnrichedResult {
+            rendered_prompt: String::new(), rendered_system_prompt: String::new(), estimated_cost_rmb: 0.0,
             enriched_summary: overview.overall_summary.clone(),
             merged_tags: overview.tags.clone(),
             key_takeaways: overview
@@ -690,6 +694,7 @@ where
                     };
 
                 detail_results.push(SegmentDetailResult {
+                    rendered_prompt: String::new(), rendered_system_prompt: String::new(), estimated_cost_rmb: 0.0,
                     segment_id: seg.id.clone(),
                     label: seg.label.clone(),
                     start_sec: seg.start_sec,
@@ -813,6 +818,7 @@ where
                     }
                     let key_takeaways = json_string_vec(&v, "key_takeaways");
                     EnrichedResult {
+                        rendered_prompt: String::new(), rendered_system_prompt: String::new(), estimated_cost_rmb: 0.0,
                         enriched_summary,
                         merged_tags,
                         key_takeaways,
@@ -823,6 +829,7 @@ where
                     }
                 } else {
                     EnrichedResult {
+                        rendered_prompt: String::new(), rendered_system_prompt: String::new(), estimated_cost_rmb: 0.0,
                         enriched_summary: res.content.trim().to_string(),
                         merged_tags: merge_tags_dedup(&overview.tags, &detail_results),
                         key_takeaways: Vec::new(),
@@ -928,6 +935,7 @@ fn fallback_merge(overview: &OverviewResult, details: &[SegmentDetailResult]) ->
         ));
     }
     EnrichedResult {
+        rendered_prompt: String::new(), rendered_system_prompt: String::new(), estimated_cost_rmb: 0.0,
         enriched_summary: text,
         merged_tags: merge_tags_dedup(&overview.tags, details),
         key_takeaways: details
@@ -1131,6 +1139,8 @@ mod tests {
         let vid_id = Uuid::new_v4().to_string();
         let out_dir = tmp_root.join("out").join("demo");
         let rec = VideoRecord {
+            project_id: "default".into(), source_folder: String::new(), edge_hash: String::new(),
+            cover_path: String::new(), starred: false, manual_tags: Vec::new(), exported_clips: Vec::new(),
             id: vid_id.clone(),
             file_path: demo_mp4.to_string_lossy().to_string(),
             filename: "demo.mp4".into(),

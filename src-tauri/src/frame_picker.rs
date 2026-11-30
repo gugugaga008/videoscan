@@ -1278,6 +1278,7 @@ where
         .collect();
 
     let result = ExtractionResult {
+        rejected_frames: Vec::new(), cover_path: String::new(),
         output_dir: out_dir.to_string_lossy().to_string(),
         budget,
         mode: mode.to_string(),

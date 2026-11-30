@@ -61,6 +61,7 @@ async fn get_tool_status(state: State<'_, AppState>) -> Result<ToolStatus, Strin
     let ffprobe_found = Path::new(&ffprobe_path).exists() || which::which(&ffprobe_path).is_ok();
 
     Ok(ToolStatus {
+        ffmpeg_version: String::new(), ffprobe_version: String::new(), data_dir: String::new(),
         ffmpeg_found,
         ffmpeg_path,
         ffprobe_found,
@@ -169,6 +170,8 @@ async fn import_videos(
         let now = Utc::now().to_rfc3339();
 
         let rec = VideoRecord {
+            project_id: "default".into(), source_folder: String::new(), edge_hash: String::new(),
+            cover_path: String::new(), starred: false, manual_tags: Vec::new(), exported_clips: Vec::new(),
             id,
             file_path: path_str,
             filename,

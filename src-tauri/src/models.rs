@@ -12,7 +12,7 @@ pub struct VideoMeta {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct PickerConfig {
     /// "economy" (~1 frame/s), "precise" (~2 frames/s), or "custom"
     pub mode: String,
@@ -71,7 +71,7 @@ impl Default for PickerConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct DetailExtractionConfig {
     /// Extra seconds padded before/after each selected detail segment
     pub padding_sec: f64,
@@ -113,7 +113,7 @@ impl Default for DetailExtractionConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct ModelEndpoint {
     pub provider_name: String,
     pub base_url: String,
@@ -142,7 +142,7 @@ impl Default for ModelEndpoint {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct PromptConfig {
     pub active_preset_id: String,
     pub overview_system_prompt: String,
@@ -414,7 +414,7 @@ pub fn default_prompt_presets() -> Vec<PromptPreset> {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct AppSettings {
     pub workspace_dir: String,
     pub ffmpeg_path: String,
@@ -430,6 +430,12 @@ pub struct AppSettings {
     pub auto_run_detail_pass: bool,
     /// Max overview contact sheets sent per VLM request (0 = send all at once)
     pub max_overview_sheets_per_call: usize,
+    pub appearance: AppearanceSettings,
+    pub concurrency: ConcurrencySettings,
+    pub storage: StorageSettings,
+    pub model_routing: ModelRoutingConfig,
+    pub custom_presets: Vec<PromptPreset>,
+    pub ffmpeg_mirrors: Vec<FfmpegMirror>,
 }
 
 impl Default for AppSettings {
@@ -449,6 +455,12 @@ impl Default for AppSettings {
             prompts: PromptConfig::default(),
             auto_run_detail_pass: true,
             max_overview_sheets_per_call: 0,
+            appearance: AppearanceSettings::default(),
+            concurrency: ConcurrencySettings::default(),
+            storage: StorageSettings::default(),
+            model_routing: ModelRoutingConfig::default(),
+            custom_presets: Vec::new(),
+            ffmpeg_mirrors: default_ffmpeg_mirrors(),
         }
     }
 }
@@ -491,6 +503,10 @@ pub struct FrameItem {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExtractionResult {
+    #[serde(default)]
+    pub rejected_frames: Vec<FrameItem>,
+    #[serde(default)]
+    pub cover_path: String,
     pub output_dir: String,
     pub budget: usize,
     pub mode: String,
@@ -551,6 +567,12 @@ pub struct TokenUsage {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OverviewResult {
+    #[serde(default)]
+    pub rendered_system_prompt: String,
+    #[serde(default)]
+    pub rendered_prompt: String,
+    #[serde(default)]
+    pub estimated_cost_rmb: f64,
     pub title: String,
     pub overall_summary: String,
     pub tags: Vec<String>,
@@ -566,6 +588,12 @@ pub struct OverviewResult {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SegmentDetailResult {
+    #[serde(default)]
+    pub rendered_system_prompt: String,
+    #[serde(default)]
+    pub rendered_prompt: String,
+    #[serde(default)]
+    pub estimated_cost_rmb: f64,
     pub segment_id: String,
     pub label: String,
     pub start_sec: f64,
@@ -589,6 +617,12 @@ pub struct SegmentDetailResult {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EnrichedResult {
+    #[serde(default)]
+    pub rendered_system_prompt: String,
+    #[serde(default)]
+    pub rendered_prompt: String,
+    #[serde(default)]
+    pub estimated_cost_rmb: f64,
     pub enriched_summary: String,
     pub merged_tags: Vec<String>,
     pub key_takeaways: Vec<String>,
@@ -601,6 +635,20 @@ pub struct EnrichedResult {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VideoRecord {
+    #[serde(default = "default_project_id")]
+    pub project_id: String,
+    #[serde(default)]
+    pub source_folder: String,
+    #[serde(default)]
+    pub edge_hash: String,
+    #[serde(default)]
+    pub cover_path: String,
+    #[serde(default)]
+    pub starred: bool,
+    #[serde(default)]
+    pub manual_tags: Vec<String>,
+    #[serde(default)]
+    pub exported_clips: Vec<ExportedClip>,
     pub id: String,
     pub file_path: String,
     pub filename: String,
@@ -620,6 +668,14 @@ pub struct VideoRecord {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PipelineProgressEvent {
+    #[serde(default)]
+    pub task_id: String,
+    #[serde(default)]
+    pub preview_frame_path: Option<String>,
+    #[serde(default)]
+    pub active_segment: Option<DetailSegment>,
+    #[serde(default)]
+    pub stream_chunk: Option<String>,
     pub video_id: String,
     pub stage: String,
     pub progress: f32,
@@ -631,9 +687,401 @@ pub struct PipelineProgressEvent {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolStatus {
+    #[serde(default)]
+    pub ffmpeg_version: String,
+    #[serde(default)]
+    pub ffprobe_version: String,
+    #[serde(default)]
+    pub data_dir: String,
     pub ffmpeg_found: bool,
     pub ffmpeg_path: String,
     pub ffprobe_found: bool,
     pub ffprobe_path: String,
     pub workspace_dir: String,
+}
+
+// v1 contracts. Configuration types use struct defaults so old settings remain readable.
+pub fn default_project_id() -> String {
+    "default".into()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ProviderConfig {
+    pub id: String,
+    pub name: String,
+    pub base_url: String,
+    pub api_key: String,
+    pub models: Vec<String>,
+    pub price_per_million_rmb: f64,
+    pub timeout_sec: u64,
+    pub enabled: bool,
+    pub last_latency_ms: Option<u64>,
+    pub headers: std::collections::BTreeMap<String, String>,
+}
+impl Default for ProviderConfig {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            base_url: String::new(),
+            api_key: String::new(),
+            models: Vec::new(),
+            price_per_million_rmb: 0.0,
+            timeout_sec: 180,
+            enabled: true,
+            last_latency_ms: None,
+            headers: Default::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct StageModelRoute {
+    pub provider_id: String,
+    pub model: String,
+    pub image_detail: String,
+    pub temperature: f32,
+    pub max_tokens: u32,
+}
+impl Default for StageModelRoute {
+    fn default() -> Self {
+        Self {
+            provider_id: "openai".into(),
+            model: "gpt-4o-mini".into(),
+            image_detail: "high".into(),
+            temperature: 0.3,
+            max_tokens: 4096,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ModelRoutingConfig {
+    pub overview: StageModelRoute,
+    pub detail: StageModelRoute,
+    pub merge: StageModelRoute,
+    pub ask: StageModelRoute,
+    pub use_llm_merge: bool,
+}
+impl Default for ModelRoutingConfig {
+    fn default() -> Self {
+        Self {
+            overview: Default::default(),
+            detail: Default::default(),
+            merge: StageModelRoute {
+                image_detail: "text".into(),
+                ..Default::default()
+            },
+            ask: Default::default(),
+            use_llm_merge: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResolvedModelRoute {
+    pub provider: ProviderConfig,
+    pub endpoint: ModelEndpoint,
+    pub price_per_million_rmb: f64,
+}
+impl ResolvedModelRoute {
+    pub fn estimate_cost(&self, total_tokens: u64) -> f64 {
+        total_tokens as f64 * self.price_per_million_rmb / 1_000_000.0
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AppearanceSettings {
+    pub language: String,
+    pub theme: String,
+    pub density: String,
+    pub close_behavior: String,
+    pub reduce_motion: bool,
+    pub onboarding_completed: bool,
+}
+impl Default for AppearanceSettings {
+    fn default() -> Self {
+        Self {
+            language: "zh-CN".into(),
+            theme: "dark".into(),
+            density: "comfortable".into(),
+            close_behavior: "tray".into(),
+            reduce_motion: false,
+            onboarding_completed: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ConcurrencySettings {
+    pub max_extract_workers: usize,
+    pub max_vlm_workers: usize,
+    pub max_retries: u32,
+    pub retry_base_delay_ms: u64,
+    pub auto_run_detail_pass: bool,
+}
+impl Default for ConcurrencySettings {
+    fn default() -> Self {
+        Self {
+            max_extract_workers: 2,
+            max_vlm_workers: 3,
+            max_retries: 3,
+            retry_base_delay_ms: 1000,
+            auto_run_detail_pass: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct StorageSettings {
+    pub data_dir: String,
+    pub storage_layout: String,
+}
+impl Default for StorageSettings {
+    fn default() -> Self {
+        Self {
+            data_dir: String::new(),
+            storage_layout: "by_project".into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct BootstrapConfig {
+    pub data_dir: String,
+    pub storage_layout: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FfmpegMirror {
+    pub id: String,
+    pub name: String,
+    pub url: String,
+    pub region: String,
+    pub description: String,
+}
+pub fn default_ffmpeg_mirrors() -> Vec<FfmpegMirror> {
+    let asset = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip";
+    vec![
+        FfmpegMirror {
+            id: "gh-proxy-btbn".into(),
+            name: "gh-proxy.com 国内加速".into(),
+            url: format!("https://gh-proxy.com/{asset}"),
+            region: "cn".into(),
+            description: "默认国内加速源".into(),
+        },
+        FfmpegMirror {
+            id: "gyan-official".into(),
+            name: "Gyan.dev 官方".into(),
+            url: "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip".into(),
+            region: "global".into(),
+            description: "官方精简版".into(),
+        },
+        FfmpegMirror {
+            id: "ghproxy-net-btbn".into(),
+            name: "ghproxy.net 备用".into(),
+            url: format!("https://ghproxy.net/{asset}"),
+            region: "cn".into(),
+            description: "国内备用源".into(),
+        },
+        FfmpegMirror {
+            id: "github-btbn-direct".into(),
+            name: "GitHub BtbN 官方".into(),
+            url: asset.into(),
+            region: "global".into(),
+            description: "官方直连".into(),
+        },
+    ]
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ProjectInput {
+    pub id: Option<String>,
+    pub name: String,
+    pub description: String,
+    pub color: String,
+    pub default_preset_id: String,
+    pub linked_folders: Vec<String>,
+}
+impl Default for ProjectInput {
+    fn default() -> Self {
+        Self {
+            id: None,
+            name: String::new(),
+            description: String::new(),
+            color: "#38bdf8".into(),
+            default_preset_id: "general".into(),
+            linked_folders: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectRecord {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub color: String,
+    pub default_preset_id: String,
+    pub linked_folders: Vec<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectSummary {
+    #[serde(flatten)]
+    pub project: ProjectRecord,
+    pub video_count: usize,
+    pub completed_count: usize,
+    pub total_duration_sec: f64,
+    pub total_tokens: u64,
+    pub estimated_cost_rmb: f64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct VideoListFilter {
+    pub project_id: Option<String>,
+    pub folder: Option<String>,
+    pub starred: Option<bool>,
+    pub status: Option<String>,
+    pub query: Option<String>,
+    pub tags: Vec<String>,
+    /// "AND" | "OR"
+    pub match_mode: String,
+    /// "updated" | "duration" | "filename"
+    pub sort_by: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportResult {
+    pub imported: Vec<VideoRecord>,
+    pub skipped_duplicates: Vec<VideoRecord>,
+    pub relocated: Vec<VideoRecord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TagStat {
+    pub tag: String,
+    pub count: usize,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GlobalSearchResult {
+    pub videos: Vec<VideoRecord>,
+    pub ocr_hits: Vec<OcrSearchHit>,
+    pub moment_hits: Vec<MomentSearchHit>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OcrSearchHit {
+    pub video_id: String,
+    pub video_title: String,
+    pub project_id: String,
+    pub timestamp_sec: f64,
+    pub text: String,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MomentSearchHit {
+    pub video_id: String,
+    pub video_title: String,
+    pub project_id: String,
+    pub start_sec: f64,
+    pub end_sec: f64,
+    pub kind: String,
+    pub title: String,
+    pub snippet: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueueTask {
+    pub id: String,
+    pub video_id: String,
+    pub project_id: String,
+    pub task_kind: String,
+    pub status: String,
+    pub current_stage: String,
+    pub progress: f64,
+    pub position: i64,
+    pub retry_count: u32,
+    pub error_message: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueueSnapshot {
+    pub tasks: Vec<QueueTask>,
+    pub extract_running: usize,
+    pub extract_limit: usize,
+    pub vlm_running: usize,
+    pub vlm_limit: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatCitation {
+    pub sec: f64,
+    pub label: String,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatMessage {
+    pub id: String,
+    pub video_id: String,
+    pub role: String,
+    pub content: String,
+    #[serde(default)]
+    pub citations: Vec<ChatCitation>,
+    pub created_at: String,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportedClip {
+    pub id: String,
+    pub start_sec: f64,
+    pub end_sec: f64,
+    pub label: String,
+    pub path: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StorageStats {
+    pub data_dir: String,
+    pub frames_bytes: u64,
+    pub detail_frames_bytes: u64,
+    pub rejected_frames_bytes: u64,
+    pub sheets_bytes: u64,
+    pub covers_bytes: u64,
+    pub exports_bytes: u64,
+    pub database_bytes: u64,
+    pub reports_bytes: u64,
+    pub other_bytes: u64,
+    pub total_bytes: u64,
+}
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CleanupResult {
+    pub deleted_files: usize,
+    pub freed_bytes: u64,
 }
