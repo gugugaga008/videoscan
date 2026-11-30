@@ -628,6 +628,7 @@ impl AppStore {
         folder: Option<&str>,
     ) -> Result<Vec<VideoRecord>> {
         self.list_videos_filtered(&VideoListFilter {
+            tagged_only: true,
             tags: tags.to_vec(),
             match_mode: match_mode.into(),
             project_id: project_id.map(str::to_owned),
@@ -1388,6 +1389,9 @@ fn filter_videos_conn(conn: &Connection, f: &VideoListFilter) -> Result<Vec<Vide
             .iter()
             .map(|s| s.to_lowercase())
             .collect();
+        if f.tagged_only && actual.is_empty() {
+            continue;
+        }
         if !tags.is_empty()
             && (if mode == "OR" {
                 tags.is_disjoint(&actual)
@@ -1591,6 +1595,7 @@ fn validate_task(t: &QueueTask) -> Result<()> {
             "idle"
                 | "restart"
                 | "extract"
+                | "extract_committed"
                 | "overview"
                 | "detail"
                 | "enrich"

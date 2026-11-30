@@ -15,6 +15,8 @@ import type {
 } from "./types";
 
 export const api = {
+  reportFrontendError: (stage: string, summary: string, rawError: string, contextJson?: string) =>
+    invoke<void>("report_frontend_error", { stage, summary, rawError, contextJson: contextJson ?? null }),
   getAppVersion: () => invoke<string>("get_app_version"),
   getToolStatus: () => invoke<ToolStatus>("get_tool_status"),
   getSettings: () => invoke<AppSettings>("get_settings"),
@@ -107,7 +109,7 @@ export const api = {
     });
   },
 
-  assetUrl: (path: string): string => path ? convertFileSrc(path) : "",
+  assetUrl: (path: string): string => path ? path.startsWith("data:image/") ? path : convertFileSrc(path) : "",
   openInOs: (path: string) => openPath(path),
   isDesktop: () => isTauri(),
   pickVideoFiles: async (): Promise<string[]> => {

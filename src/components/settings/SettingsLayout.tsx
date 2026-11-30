@@ -13,15 +13,17 @@ import { StorageSettings } from "./StorageSettings";
 
 type SettingsTab = "general" | "providers" | "routing" | "picker" | "concurrency" | "deps" | "storage";
 export interface SettingsProps {
+  navigationTarget?:string; onNavigate?:(target:string)=>void;
   settings: AppSettings; providers: ProviderConfig[]; projects: ProjectSummary[]; tools: ToolStatus | null;
   installProgress: FfmpegInstallProgress | null; installing: boolean;
   onSave: (settings: AppSettings) => Promise<void>; onAppearance: (appearance: Partial<AppearanceSettings>) => void;
   onRefreshProviders: () => Promise<void>; onRefreshTools: () => Promise<void>; onDataChanged: () => Promise<void>;
   onInstall: (url: string) => Promise<void>; onNotify: (message: string) => void;
 }
-export function SettingsLayout({ settings, providers, projects, tools, installProgress, installing, onSave, onAppearance, onRefreshProviders, onRefreshTools, onDataChanged, onInstall, onNotify }: SettingsProps) {
+export function SettingsLayout({ navigationTarget, settings, providers, projects, tools, installProgress, installing, onSave, onAppearance, onRefreshProviders, onRefreshTools, onDataChanged, onInstall, onNotify }: SettingsProps) {
   const { t } = useI18n();
   const [tab, setTab] = useState<SettingsTab>("general");
+  useEffect(()=>{const target=(navigationTarget??"").replace(/^#?settings:/,"").split("?")[0];if(["general","providers","routing","picker","concurrency","deps","storage"].includes(target))setTab(target as SettingsTab);},[navigationTarget]);
   const [draft, setDraft] = useState(settings);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);

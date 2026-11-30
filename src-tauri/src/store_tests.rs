@@ -56,6 +56,35 @@ fn project(store: &AppStore, name: &str) -> ProjectRecord {
 }
 
 #[test]
+fn tag_explorer_empty_selection_returns_only_two_tagged_assets_not_five_idle_assets() {
+    let tmp = TestDir::new();
+    let store = AppStore::open(&tmp.join("data")).unwrap();
+    for index in 0..7 {
+        let source = tmp.join(&format!("v{index}.mp4"));
+        put(&source, format!("source {index}").as_bytes());
+        let mut video = record(
+            &format!("v{index}"),
+            &source,
+            &tmp.join(&format!("data/projects/v{index}")),
+            "default",
+        );
+        if index == 5 {
+            video.manual_tags = vec!["手动标签".into()];
+        }
+        if index == 6 {
+            video.overview = Some(overview(&["模型标签"]));
+            video.status = "completed".into();
+        }
+        store.upsert_video(&video).unwrap();
+    }
+    let result = store.filter_videos_by_tags(&[], "AND", None, None).unwrap();
+    assert_eq!(result.len(), 2);
+    assert!(result.iter().all(|r| !collect_all_tags(r).is_empty()));
+    assert!(result.iter().all(|r| r.id == "v5" || r.id == "v6"));
+    assert_eq!(store.list_videos(None, None).unwrap().len(), 7);
+}
+
+#[test]
 fn legacy_schema_and_settings_migrate_idempotently_without_losing_records() {
     let tmp = TestDir::new();
     let source = tmp.join("source.mp4");

@@ -1,3 +1,4 @@
+import { SafeImage } from "../common/SafeImage";
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { ArrowDown, ArrowRight, ExternalLink, Film, Pause, Play, Plus, Scissors } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent } from "react";
@@ -206,7 +207,7 @@ export function TimelinePlayerMode({ active = true }: { active?: boolean }) {
     const element = player.current;
     if (!Number.isFinite(sec)) return;
     const total = element && Number.isFinite(element.duration) ? element.duration : duration;
-    const position = clampTime(sec, total);
+    const position = total > 0 ? clampTime(sec, total) : Math.max(0, sec);
     resume.current = { sec: position, play: autoplay || resume.current.play };
     if (element && element.readyState >= 1) element.currentTime = position;
     setCurrentTime(position);
@@ -237,7 +238,7 @@ export function TimelinePlayerMode({ active = true }: { active?: boolean }) {
     if (!active) return;
     const handleKey = (event: KeyboardEvent) => {
       if (event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey || event.isComposing
-        || isInputTarget(event.target) || document.querySelector("dialog[open]")) return;
+        || isInputTarget(event.target) || document.querySelector("dialog[open], [role='dialog'][aria-modal='true']")) return;
       if (event.code === "Space") { event.preventDefault(); togglePlay(); }
       if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
         event.preventDefault();
@@ -355,7 +356,7 @@ export function TimelinePlayerMode({ active = true }: { active?: boolean }) {
               onRateChange={(event) => setSpeed(event.currentTarget.playbackRate)}
               onError={() => triggerFallback(t("studio.player.mediaError"))}
               aria-label={video.overview?.title || video.filename} /> : <div className="sw-frame-fallback">
-              {previewPath ? <img key={previewPath} src={convertFileSrc(previewPath)} alt={nearestFrame ? t("studio.player.frameAt", { time: clock(nearestFrame.timestamp) }) : t("studio.player.coverPreview")}
+              {previewPath ? <SafeImage key={previewPath} src={convertFileSrc(previewPath)} alt={nearestFrame ? t("studio.player.frameAt", { time: clock(nearestFrame.timestamp) }) : t("studio.player.coverPreview")}
                 style={{ opacity: loadedImage === previewPath ? 1 : 0 }}
                 onLoad={() => setLoadedImage(previewPath)}
                 onError={(event) => {

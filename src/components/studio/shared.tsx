@@ -1,3 +1,4 @@
+import { SafeImage } from "../common/SafeImage";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { ChevronLeft, ChevronRight, Download, ExternalLink, ImagePlus, Play, X } from "lucide-react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
@@ -38,12 +39,8 @@ export function AssetImage({ path, alt, className = "", eager = false }: {
   path: string; alt: string; className?: string; eager?: boolean;
 }) {
   const { t } = useI18n(studioMessages);
-  const [failed, setFailed] = useState(false);
-  useEffect(() => setFailed(false), [path]);
   return <div className={`sw-image ${className}`}>
-    {failed || !path
-      ? <span className="sw-image-error" role="status">{t("studio.gallery.imageError")}</span>
-      : <img src={convertFileSrc(path)} alt={alt} loading={eager ? "eager" : "lazy"} decoding="async" onError={() => setFailed(true)} />}
+    <SafeImage src={path ? convertFileSrc(path) : undefined} alt={alt} loading={eager ? "eager" : "lazy"} decoding="async" fallback={<span className="sw-image-error" role="status">{t("studio.gallery.imageError")}</span>}/>
   </div>;
 }
 

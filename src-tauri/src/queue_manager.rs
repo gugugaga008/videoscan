@@ -553,50 +553,59 @@ impl QueueManager {
             extract_active: self.extract_active.clone(),
             vlm_active: self.vlm_active.clone(),
         };
-        let result = crate::runtime::scope(
-            context,
-            crate::runtime::retry_scope(
-                retry_reporter,
-                crate::runtime::restart_scope(task.current_stage == "restart", async {
-                    match task.task_kind.as_str() {
-                        "extract" => {
-                            pipeline::run_stage_extract(
-                                &self.store,
-                                &settings,
-                                &video_id,
-                                on_progress,
-                            )
-                            .await
+        let activity_manager = Arc::downgrade(&self);
+        let activity: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            if let Some(manager) = activity_manager.upgrade() {
+                manager.broadcast();
+            }
+        });
+        let result = crate::runtime::activity_scope(
+            activity,
+            crate::runtime::scope(
+                context,
+                crate::runtime::retry_scope(
+                    retry_reporter,
+                    crate::runtime::restart_scope(task.current_stage == "restart", async {
+                        match task.task_kind.as_str() {
+                            "extract" => {
+                                pipeline::run_stage_extract(
+                                    &self.store,
+                                    &settings,
+                                    &video_id,
+                                    on_progress,
+                                )
+                                .await
+                            }
+                            "overview" => {
+                                pipeline::run_stage_overview(
+                                    &self.store,
+                                    &settings,
+                                    &video_id,
+                                    on_progress,
+                                )
+                                .await
+                            }
+                            "detail" => {
+                                pipeline::run_stage_detail_and_enrich(
+                                    &self.store,
+                                    &settings,
+                                    &video_id,
+                                    on_progress,
+                                )
+                                .await
+                            }
+                            _ => {
+                                pipeline::run_full_pipeline(
+                                    &self.store,
+                                    &settings,
+                                    &video_id,
+                                    on_progress,
+                                )
+                                .await
+                            }
                         }
-                        "overview" => {
-                            pipeline::run_stage_overview(
-                                &self.store,
-                                &settings,
-                                &video_id,
-                                on_progress,
-                            )
-                            .await
-                        }
-                        "detail" => {
-                            pipeline::run_stage_detail_and_enrich(
-                                &self.store,
-                                &settings,
-                                &video_id,
-                                on_progress,
-                            )
-                            .await
-                        }
-                        _ => {
-                            pipeline::run_full_pipeline(
-                                &self.store,
-                                &settings,
-                                &video_id,
-                                on_progress,
-                            )
-                            .await
-                        }
-                    }
-                }),
+                    }),
+                ),
             ),
         )
         .await;

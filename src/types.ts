@@ -186,6 +186,7 @@ export interface ProjectSummary extends ProjectRecord {
 }
 
 export interface VideoListFilter {
+  taggedOnly?: boolean;
   projectId?: string | null;
   folder?: string | null;
   starred?: boolean | null;

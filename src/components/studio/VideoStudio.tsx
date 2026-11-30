@@ -5,7 +5,7 @@ import { openPath } from "@tauri-apps/plugin-opener";
 import { ArrowLeft, Download, ExternalLink, FolderOpen, RefreshCw, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useI18n } from "../../i18n";
-import type { PipelineProgressEvent, VideoRecord } from "../../types";
+import type { PipelineProgressEvent, QueueSnapshot, VideoRecord } from "../../types";
 import { AskVideoMode } from "./AskVideoMode";
 import { StudioContext, type StudioContextValue, type StudioImage } from "./context";
 import { FrameGalleryMode } from "./FrameGalleryMode";
@@ -100,26 +100,29 @@ function VideoStudioSession({ video: inputVideo, onBack, onRefresh, onNotify, in
     }
   }, [onNotify, t]);
 
-  // Debounce frame-level events so trace views update without hammering SQLite.
+  // Refresh only this asset on committed products or state transitions, never per SSE token.
   useEffect(() => {
     let disposed = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let signature="";
     const unlisten: UnlistenFn[] = [];
     const schedule = () => {
       if (timer || disposed) return;
       timer = setTimeout(() => {
         timer = undefined;
-        if (!disposed) void refresh();
-      }, 700);
+        void invoke<VideoRecord|null>("get_video",{videoId:inputVideo.id}).then(record=>{if(!disposed&&record)setVideo(record);}).catch(cause=>{if(!disposed)setError(t("studio.refreshError",{message:String(cause)}));});
+      }, 400);
     };
     const subscriptions = [
       listen<PipelineProgressEvent>("pipeline-progress", (event) => {
-        if (event.payload.videoId === inputVideo.id) {
-          setProgress(event.payload);
-          schedule();
-        }
+        if (event.payload.videoId !== inputVideo.id || event.payload.streamChunk) return;
+        setProgress(event.payload);
+        if(["extract_committed","done"].includes(event.payload.stage)||event.payload.level==="error")schedule();
       }),
-      listen("queue-updated", schedule),
+      listen<QueueSnapshot>("queue-updated", event=>{
+        const next=event.payload.tasks.filter(task=>task.videoId===inputVideo.id).map(task=>`${task.id}:${task.status}:${task.currentStage}`).join("|");
+        if(signature!==next){signature=next;schedule();}
+      }),
     ];
     for (const subscription of subscriptions) {
       void subscription.then((stop) => disposed ? stop() : unlisten.push(stop)).catch((cause) => {
@@ -127,12 +130,12 @@ function VideoStudioSession({ video: inputVideo, onBack, onRefresh, onNotify, in
       });
     }
     return () => { disposed = true; if (timer) clearTimeout(timer); unlisten.forEach((stop) => stop()); };
-  }, [inputVideo.id, refresh, t]);
+  }, [inputVideo.id, t]);
 
   useEffect(() => {
     const handleKey = (event: KeyboardEvent) => {
       if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey || event.isComposing
-        || isInputTarget(event.target, false) || document.querySelector("dialog[open]")) return;
+        || isInputTarget(event.target, false) || document.querySelector("dialog[open], [role='dialog'][aria-modal='true']")) return;
       const index = Number(event.key) - 1;
       if (/^[1-5]$/.test(event.key)) {
         event.preventDefault();

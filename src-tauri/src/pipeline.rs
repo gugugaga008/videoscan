@@ -15,6 +15,7 @@ use crate::vision_client::{
     call_vision_model_with_options, extract_json_value, VisionRequestOptions,
 };
 use anyhow::{anyhow, Context, Result};
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use chrono::Utc;
 use serde_json::{json, Value};
 use std::collections::hash_map::DefaultHasher;
@@ -22,8 +23,17 @@ use std::ffi::OsString;
 use std::fs;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 use uuid::Uuid;
+
+fn preview_thumbnail(path: &str) -> Result<String> {
+    let image = image::open(path).with_context(|| format!("读取抽帧缩略图失败: {path}"))?;
+    let small = image.thumbnail(160, 90).to_rgb8();
+    let mut bytes = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 60).encode_image(&small)?;
+    Ok(format!("data:image/jpeg;base64,{}", BASE64.encode(bytes)))
+}
 
 fn now_iso() -> String {
     Utc::now().to_rfc3339()
@@ -623,22 +633,36 @@ where
         let preview = on_progress.clone();
         let id = video_id.to_string();
         let preview_id = id.clone();
+        let preview_count = AtomicUsize::new(0);
         let extracted = tokio::task::spawn_blocking(move || {
             let _permit = permit;
             with_cancellation_token(token, || {
                 with_frame_preview(
                     move |path| {
-                        emit_event(
-                            &preview,
-                            &preview_id,
-                            "extract",
-                            0.80,
-                            "已选出清晰关键帧",
-                            "info",
-                            Some(path),
-                            None,
-                            None,
-                        );
+                        if preview_count.fetch_add(1, Ordering::Relaxed) >= 8 {
+                            return;
+                        }
+                        match preview_thumbnail(path) {
+                            Ok(thumbnail) => emit_event(
+                                &preview,
+                                &preview_id,
+                                "extract",
+                                0.80,
+                                "已选出清晰关键帧",
+                                "info",
+                                Some(&thumbnail),
+                                None,
+                                None,
+                            ),
+                            Err(error) => emit_progress(
+                                &preview,
+                                &preview_id,
+                                "extract",
+                                0.80,
+                                &format!("缩略预览不可用: {error:#}"),
+                                "warn",
+                            ),
+                        }
                     },
                     || {
                         run_overview_extraction(
@@ -690,19 +714,21 @@ where
         installation.committed = true;
         drop(installation);
         save_report_files(&record)?;
-        for frame in &record.extraction.as_ref().unwrap().frames {
-            emit_event(
-                &on_progress,
-                video_id,
-                "extract",
-                1.0,
-                "抽帧成果已保存",
-                "info",
-                Some(&frame.path),
-                None,
-                None,
-            );
-        }
+        emit_event(
+            &on_progress,
+            video_id,
+            "extract_committed",
+            1.0,
+            "抽帧成果已保存",
+            "info",
+            record
+                .extraction
+                .as_ref()
+                .and_then(|e| e.frames.first())
+                .map(|f| f.path.as_str()),
+            None,
+            None,
+        );
         Ok(())
     }
     .await;
@@ -1043,6 +1069,7 @@ where
             let worker_directory = directory.clone();
             let worker_segment = segment.clone();
             let preview_segment = segment.clone();
+            let preview_count = AtomicUsize::new(0);
             let preview = callback.clone();
             let id = record.id.clone();
             let config = settings.detail_extraction.clone();
@@ -1052,17 +1079,30 @@ where
                 with_cancellation_token(token, || {
                     with_frame_preview(
                         move |path| {
-                            emit_event(
-                                &preview,
-                                &id,
-                                "detail",
-                                progress,
-                                "细节关键帧已就绪",
-                                "info",
-                                Some(path),
-                                Some(&preview_segment),
-                                None,
-                            );
+                            if preview_count.fetch_add(1, Ordering::Relaxed) >= 8 {
+                                return;
+                            }
+                            match preview_thumbnail(path) {
+                                Ok(thumbnail) => emit_event(
+                                    &preview,
+                                    &id,
+                                    "detail",
+                                    progress,
+                                    "细节关键帧已就绪",
+                                    "info",
+                                    Some(&thumbnail),
+                                    Some(&preview_segment),
+                                    None,
+                                ),
+                                Err(error) => emit_progress(
+                                    &preview,
+                                    &id,
+                                    "detail",
+                                    progress,
+                                    &format!("细节缩略预览不可用: {error:#}"),
+                                    "warn",
+                                ),
+                            }
                         },
                         || {
                             extract_detail_segment_frames(
@@ -1654,11 +1694,32 @@ mod tests {
             assert!((cost - 0.0015).abs() < 0.000001);
         }
         drop(sent);
-        assert!(events
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|event| event["previewFramePath"].is_string()));
+        {
+            let recorded = events.lock().unwrap();
+            let previews = recorded
+                .iter()
+                .filter(|event| event["stage"] == "extract")
+                .filter_map(|event| event["previewFramePath"].as_str())
+                .collect::<Vec<_>>();
+            assert!(!previews.is_empty() && previews.len() <= 8);
+            for data in previews {
+                assert!(data.starts_with("data:image/jpeg;base64,"));
+                let bytes = BASE64.decode(data.split_once(',').unwrap().1).unwrap();
+                let image = image::load_from_memory(&bytes).unwrap();
+                assert!(image.width() <= 160 && image.height() <= 90);
+            }
+            assert_eq!(
+                recorded
+                    .iter()
+                    .filter(|event| event["stage"] == "extract_committed")
+                    .count(),
+                1
+            );
+            assert!(!recorded
+                .iter()
+                .filter_map(|event| event["previewFramePath"].as_str())
+                .any(|path| path.contains(".extract_")));
+        }
         assert!(events
             .lock()
             .unwrap()

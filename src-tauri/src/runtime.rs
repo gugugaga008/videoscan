@@ -54,6 +54,14 @@ tokio::task_local! {
     static CONTEXT: RuntimeContext;
     static FORCE_RESTART: bool;
     static RETRY_REPORTER: RetryReporter;
+    static ACTIVITY_REPORTER: Arc<dyn Fn()+Send+Sync>;
+}
+
+pub async fn activity_scope<T>(
+    reporter: Arc<dyn Fn() + Send + Sync>,
+    future: impl Future<Output = T>,
+) -> T {
+    ACTIVITY_REPORTER.scope(reporter, future).await
 }
 
 /// Existing pipeline call sites inherit the reporter; no request-options changes are needed.
@@ -94,6 +102,7 @@ pub fn check_cancelled() -> Result<()> {
 pub struct ChannelPermit {
     permit: Option<OwnedSemaphorePermit>,
     active: Option<Arc<AtomicUsize>>,
+    reporter: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl Drop for ChannelPermit {
@@ -104,6 +113,9 @@ impl Drop for ChannelPermit {
         // Release the permit after decrementing the counter; snapshots never overcount
         // an operation that just acquired the same slot.
         self.permit.take();
+        if let Some(reporter) = &self.reporter {
+            reporter();
+        }
     }
 }
 
@@ -112,6 +124,7 @@ async fn acquire(extract: bool) -> Result<ChannelPermit> {
         return Ok(ChannelPermit {
             permit: None,
             active: None,
+            reporter: None,
         });
     };
     let (slots, active) = if extract {
@@ -128,9 +141,14 @@ async fn acquire(extract: bool) -> Result<ChannelPermit> {
         return Err(anyhow!("任务已取消"));
     }
     active.fetch_add(1, Ordering::SeqCst);
+    let reporter = ACTIVITY_REPORTER.try_with(Clone::clone).ok();
+    if let Some(reporter) = &reporter {
+        reporter();
+    }
     Ok(ChannelPermit {
         permit: Some(permit),
         active: Some(active),
+        reporter,
     })
 }
 

@@ -960,6 +960,8 @@ pub struct ProjectSummary {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct VideoListFilter {
+    #[serde(default)]
+    pub tagged_only: bool,
     pub project_id: Option<String>,
     pub folder: Option<String>,
     pub starred: Option<bool>,

@@ -459,13 +459,7 @@ mod desktop {
     ) -> Cmd<Vec<VideoRecord>> {
         state
             .store
-            .list_videos_filtered(&VideoListFilter {
-                tags,
-                match_mode,
-                project_id,
-                folder,
-                ..Default::default()
-            })
+            .filter_videos_by_tags(&tags, &match_mode, project_id.as_deref(), folder.as_deref())
             .map_err(error)
     }
     #[tauri::command]

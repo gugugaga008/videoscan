@@ -5,6 +5,7 @@ import { useI18n } from "../../i18n";
 import { collectVideoTags, fmtClock, videoCost, videoTitle, type VideoRecord } from "../../types";
 import { ContextMenu, type MenuItem } from "./ContextMenu";
 import { StatusBadge } from "./UI";
+import { SafeImage } from "./SafeImage";
 
 export interface VideoActions {
   onOpen: (video: VideoRecord, initialSeek?: number) => void;
@@ -20,7 +21,6 @@ export const VideoCard = memo(function VideoCard({ video, actions, selected, onS
   const { t } = useI18n();
   const [ratio, setRatio] = useState<number | null>(null);
   const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
-  const [failedPath, setFailedPath] = useState("");
   const loaded = useRef(false);
   const frames = useMemo(() => {
     const source = video.extraction?.frames ?? [];
@@ -53,7 +53,7 @@ export const VideoCard = memo(function VideoCard({ video, actions, selected, onS
   ];
   return <article className={`vcard ${list ? "vcard-list" : ""} ${selected ? "is-selected" : ""}`} onContextMenu={event => { event.preventDefault(); setMenu({ x: event.clientX, y: event.clientY }); }}>
     <div className="vcard-thumb" onMouseMove={scrub} onMouseLeave={() => setRatio(null)} onClick={() => actions.onOpen(video)}>
-      {imagePath && failedPath !== imagePath ? <img loading="lazy" decoding="async" src={api.assetUrl(imagePath)} alt={title} onError={() => setFailedPath(imagePath)}/> : <div className="video-placeholder"><Film size={38} strokeWidth={1}/><span>{video.filename.split(".").at(-1)?.toUpperCase()}</span></div>}
+      <SafeImage loading="lazy" decoding="async" src={imagePath ? api.assetUrl(imagePath) : ""} alt={title} fallback={<div className="video-placeholder"><Film size={38} strokeWidth={1}/><span>{video.filename.split(".").at(-1)?.toUpperCase()}</span></div>}/>
       <span className="scrub-hint">{t(frames.length ? "video.scrub" : "video.noPreview")}</span>
       <span className="duration-chip mono">{currentFrame ? `${fmtClock(currentFrame.timestamp)} / ` : ""}{fmtClock(video.meta?.duration ?? 0)}</span>
       {frames.length > 0 && <div className={`scrub-bar ${ratio !== null ? "visible" : ""}`}><div className="scrub-fill" style={{ width: `${(ratio ?? 0) * 100}%` }}/></div>}
@@ -73,7 +73,7 @@ export const VideoCard = memo(function VideoCard({ video, actions, selected, onS
 export function VideoCollection({ videos, actions, list, selected, onSelect }: {
   videos: VideoRecord[]; actions: VideoActions; list?: boolean; selected?: Set<string>; onSelect?: (id: string, selected: boolean) => void;
 }) {
-  return <div className={list ? "video-list-view" : "video-grid"}>{videos.map(video => <VideoCard key={video.id} video={video} actions={actions} list={list} selected={selected?.has(video.id)} onSelect={onSelect ? value => onSelect(video.id, value) : undefined}/>)}</div>;
+  return <div className={`${list ? "video-list-view" : "video-grid"} ${selected?.size ? "is-multiselect" : ""}`}>{videos.map(video => <VideoCard key={video.id} video={video} actions={actions} list={list} selected={selected?.has(video.id)} onSelect={onSelect ? value => onSelect(video.id, value) : undefined}/>)}</div>;
 }
 
 export const VideoEmptyIcon = Clapperboard;
