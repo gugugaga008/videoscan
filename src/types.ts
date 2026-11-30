@@ -1,3 +1,13 @@
+// JSON contracts use camelCase, matching Rust #[serde(rename_all = "camelCase")].
+export type Language = "zh-CN" | "en-US";
+export type ThemeMode = "dark" | "light" | "system";
+export type MainPage = "search" | "library" | "tags" | "queue" | "prompts" | "settings";
+export type TaskKind = "full" | "extract" | "overview" | "detail";
+export type QueueStatus = "queued" | "running" | "paused" | "completed" | "failed" | "cancelled";
+export type SearchScope = "all" | "video" | "ocr" | "moment";
+export type ReorderDirection = "up" | "down" | "top";
+export type MatchMode = "AND" | "OR";
+
 export interface VideoMeta {
   width: number;
   height: number;
@@ -43,6 +53,7 @@ export interface DetailExtractionConfig {
   individualMaxWidth: number;
 }
 
+// Retained for existing pipeline/studio consumers and migrated settings.
 export interface ModelEndpoint {
   providerName: string;
   baseUrl: string;
@@ -52,6 +63,57 @@ export interface ModelEndpoint {
   temperature: number;
   maxTokens: number;
   timeoutSec: number;
+}
+
+export interface ProviderConfig {
+  id: string;
+  name: string;
+  baseUrl: string;
+  apiKey: string;
+  models: string[];
+  pricePerMillionRmb: number;
+  timeoutSec: number;
+  enabled: boolean;
+  lastLatencyMs: number | null;
+  headers: Record<string, string>;
+}
+
+export interface StageModelRoute {
+  providerId: string;
+  model: string;
+  imageDetail: "high" | "auto" | "low" | "text" | string;
+  temperature: number;
+  maxTokens: number;
+}
+
+export interface ModelRoutingConfig {
+  overview: StageModelRoute;
+  detail: StageModelRoute;
+  merge: StageModelRoute;
+  ask: StageModelRoute;
+  useLlmMerge: boolean;
+}
+
+export interface AppearanceSettings {
+  language: Language;
+  theme: ThemeMode;
+  density: "comfortable" | "compact";
+  closeBehavior: "tray" | "exit";
+  reduceMotion: boolean;
+  onboardingCompleted: boolean;
+}
+
+export interface ConcurrencySettings {
+  maxExtractWorkers: number;
+  maxVlmWorkers: number;
+  maxRetries: number;
+  retryBaseDelayMs: number;
+  autoRunDetailPass: boolean;
+}
+
+export interface StorageSettings {
+  dataDir: string;
+  storageLayout: "by_project" | "flat" | string;
 }
 
 export interface PromptConfig {
@@ -89,6 +151,52 @@ export interface AppSettings {
   prompts: PromptConfig;
   autoRunDetailPass: boolean;
   maxOverviewSheetsPerCall: number;
+  appearance: AppearanceSettings;
+  concurrency: ConcurrencySettings;
+  storage: StorageSettings;
+  modelRouting: ModelRoutingConfig;
+  customPresets: PromptPreset[];
+  ffmpegMirrors: FfmpegMirror[];
+}
+
+export interface ProjectInput {
+  id: string | null;
+  name: string;
+  description: string;
+  color: string;
+  defaultPresetId: string;
+  linkedFolders: string[];
+}
+
+export interface ProjectRecord extends Omit<ProjectInput, "id"> {
+  id: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ProjectSummary extends ProjectRecord {
+  videoCount: number;
+  completedCount: number;
+  totalDurationSec: number;
+  totalTokens: number;
+  estimatedCostRmb: number;
+}
+
+export interface VideoListFilter {
+  projectId?: string | null;
+  folder?: string | null;
+  starred?: boolean | null;
+  status?: string | null;
+  query?: string | null;
+  tags?: string[];
+  matchMode?: MatchMode | string;
+  sortBy?: "updated" | "duration" | "filename" | string;
+}
+
+export interface ImportResult {
+  imported: VideoRecord[];
+  skippedDuplicates: VideoRecord[];
+  relocated: VideoRecord[];
 }
 
 export interface FrameQuality {
@@ -134,6 +242,8 @@ export interface ExtractionResult {
   coldBins: number;
   candidates: number;
   elapsedMs: number;
+  rejectedFrames: FrameItem[];
+  coverPath: string;
 }
 
 export interface TimelineEvent {
@@ -176,6 +286,9 @@ export interface OverviewResult {
   modelUsed: string;
   usage: TokenUsage;
   elapsedMs: number;
+  renderedPrompt: string;
+  renderedSystemPrompt: string;
+  estimatedCostRmb: number;
 }
 
 export interface SegmentDetailResult {
@@ -197,6 +310,9 @@ export interface SegmentDetailResult {
   modelUsed: string;
   usage: TokenUsage;
   elapsedMs: number;
+  renderedPrompt: string;
+  renderedSystemPrompt: string;
+  estimatedCostRmb: number;
 }
 
 export interface EnrichedResult {
@@ -207,6 +323,18 @@ export interface EnrichedResult {
   modelUsed: string;
   usage: TokenUsage;
   elapsedMs: number;
+  renderedPrompt: string;
+  renderedSystemPrompt: string;
+  estimatedCostRmb: number;
+}
+
+export interface ExportedClip {
+  id: string;
+  startSec: number;
+  endSec: number;
+  label: string;
+  path: string;
+  createdAt: string;
 }
 
 export interface VideoRecord {
@@ -223,14 +351,78 @@ export interface VideoRecord {
   enriched: EnrichedResult | null;
   createdAt: string;
   updatedAt: string;
+  projectId: string;
+  sourceFolder: string;
+  edgeHash: string;
+  coverPath: string;
+  starred: boolean;
+  manualTags: string[];
+  exportedClips: ExportedClip[];
+}
+
+export interface OcrSearchHit {
+  videoId: string;
+  videoTitle: string;
+  projectId: string;
+  timestampSec: number;
+  text: string;
+}
+
+export interface MomentSearchHit {
+  videoId: string;
+  videoTitle: string;
+  projectId: string;
+  startSec: number;
+  endSec: number;
+  kind: "timeline" | "highlight" | "detail" | string;
+  title: string;
+  snippet: string;
+}
+
+export interface GlobalSearchResult {
+  videos: VideoRecord[];
+  ocrHits: OcrSearchHit[];
+  momentHits: MomentSearchHit[];
+}
+
+export interface TagStat {
+  tag: string;
+  count: number;
+}
+
+export interface QueueTask {
+  id: string;
+  videoId: string;
+  projectId: string;
+  taskKind: TaskKind | string;
+  status: QueueStatus | string;
+  currentStage: string;
+  progress: number;
+  position: number;
+  retryCount: number;
+  errorMessage: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface QueueSnapshot {
+  tasks: QueueTask[];
+  extractRunning: number;
+  vlmRunning: number;
+  extractLimit: number;
+  vlmLimit: number;
 }
 
 export interface PipelineProgressEvent {
+  taskId: string;
   videoId: string;
   stage: string;
   progress: number;
   message: string;
   level: "info" | "warn" | "error" | string;
+  previewFramePath?: string | null;
+  activeSegment?: DetailSegment | null;
+  streamChunk?: string | null;
   timestamp: string;
 }
 
@@ -240,9 +432,78 @@ export interface ToolStatus {
   ffprobeFound: boolean;
   ffprobePath: string;
   workspaceDir: string;
+  dataDir: string;
+  ffmpegVersion: string;
+  ffprobeVersion: string;
+}
+
+export interface FfmpegMirror {
+  id: string;
+  name: string;
+  url: string;
+  region: "cn" | "global" | "custom" | string;
+  description: string;
+}
+
+export interface MirrorProbeResult {
+  id: string;
+  ok: boolean;
+  latencyMs: number | null;
+  statusCode: number | null;
+  error: string | null;
+}
+
+export interface FfmpegInstallProgress {
+  stage: "downloading" | "extracting" | "verifying" | "done" | "error";
+  downloadedBytes: number;
+  totalBytes: number;
+  percent: number;
+  speedBps: number;
+  message: string;
+}
+
+export interface StorageStats {
+  dataDir: string;
+  framesBytes: number;
+  detailFramesBytes: number;
+  rejectedFramesBytes: number;
+  sheetsBytes: number;
+  coversBytes: number;
+  exportsBytes: number;
+  databaseBytes: number;
+  reportsBytes: number;
+  otherBytes: number;
+  totalBytes: number;
+}
+
+export interface CleanupResult {
+  deletedFiles: number;
+  freedBytes: number;
+}
+
+export interface ConnectionTestResult {
+  ok: boolean;
+  latencyMs: number;
+  model: string;
+  message: string;
+}
+
+export interface ChatCitation {
+  sec: number;
+  label: string;
+}
+
+export interface ChatMessage {
+  id: string;
+  videoId: string;
+  role: "user" | "assistant" | string;
+  content: string;
+  citations: ChatCitation[];
+  createdAt: string;
 }
 
 export interface ProviderPreset {
+  id: string;
   name: string;
   baseUrl: string;
   defaultModel: string;
@@ -250,84 +511,51 @@ export interface ProviderPreset {
 }
 
 export const PROVIDER_PRESETS: ProviderPreset[] = [
-  {
-    name: "阿里云百炼 (Qwen-VL)",
-    baseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1",
-    defaultModel: "qwen-vl-max",
-    hint: "通义千问视觉大模型，中文理解与拼图识别强，性价比高",
-  },
-  {
-    name: "OpenRouter",
-    baseUrl: "https://openrouter.ai/api/v1",
-    defaultModel: "google/gemini-2.5-flash",
-    hint: "一个 Key 调用 Gemini / GPT-4o / Claude / Qwen 等全部云端视觉模型",
-  },
-  {
-    name: "OpenAI",
-    baseUrl: "https://api.openai.com/v1",
-    defaultModel: "gpt-4o-mini",
-    hint: "官方 OpenAI Vision 接口，支持 gpt-4o / gpt-4o-mini",
-  },
-  {
-    name: "SiliconFlow (硅基流动)",
-    baseUrl: "https://api.siliconflow.cn/v1",
-    defaultModel: "Qwen/Qwen2.5-VL-72B-Instruct",
-    hint: "国内高速视觉模型 API，支持 Qwen2.5-VL 系列",
-  },
-  {
-    name: "Ollama (本地部署)",
-    baseUrl: "http://127.0.0.1:11434/v1",
-    defaultModel: "qwen2.5vl:7b",
-    hint: "完全离线本地视觉模型，无需 API Key，隐私无忧",
-  },
-  {
-    name: "自定义 OpenAI 兼容",
-    baseUrl: "http://127.0.0.1:8000/v1",
-    defaultModel: "",
-    hint: "vLLM / LM Studio / OneAPI / NewAPI 等任意兼容接口",
-  },
+  { id: "dashscope", name: "DashScope", baseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1", defaultModel: "qwen-vl-plus", hint: "provider.dashscopeHint" },
+  { id: "openrouter", name: "OpenRouter", baseUrl: "https://openrouter.ai/api/v1", defaultModel: "google/gemini-2.5-flash", hint: "provider.openrouterHint" },
+  { id: "openai", name: "OpenAI", baseUrl: "https://api.openai.com/v1", defaultModel: "gpt-4o-mini", hint: "provider.openaiHint" },
+  { id: "siliconflow", name: "SiliconFlow", baseUrl: "https://api.siliconflow.cn/v1", defaultModel: "Qwen/Qwen2.5-VL-72B-Instruct", hint: "provider.siliconflowHint" },
+  { id: "ollama", name: "Ollama", baseUrl: "http://127.0.0.1:11434/v1", defaultModel: "qwen2.5vl:7b", hint: "provider.ollamaHint" },
+  { id: "custom", name: "provider.custom", baseUrl: "http://127.0.0.1:8000/v1", defaultModel: "", hint: "provider.customHint" },
 ];
 
 export function fmtClock(sec: number): string {
-  const s = Math.max(0, Math.floor(sec));
+  const s = Math.max(0, Math.floor(Number.isFinite(sec) ? sec : 0));
   const h = Math.floor(s / 3600);
   const m = Math.floor((s % 3600) / 60);
-  const r = s % 60;
-  if (h > 0) {
-    return `${h}:${String(m).padStart(2, "0")}:${String(r).padStart(2, "0")}`;
-  }
-  return `${String(m).padStart(2, "0")}:${String(r).padStart(2, "0")}`;
-}
-
-export function statusMeta(status: string): { label: string; tone: string } {
-  switch (status) {
-    case "idle":
-      return { label: "待处理", tone: "muted" };
-    case "extracting":
-      return { label: "抽帧合成中", tone: "active" };
-    case "extracted":
-      return { label: "已出大图", tone: "info" };
-    case "overviewing":
-      return { label: "模型总览中", tone: "active" };
-    case "overview_done":
-      return { label: "总览完成", tone: "warn" };
-    case "detailing":
-      return { label: "细节精看中", tone: "active" };
-    case "enriching":
-      return { label: "融合描述中", tone: "active" };
-    case "completed":
-      return { label: "分析完成", tone: "success" };
-    case "error":
-      return { label: "出错", tone: "danger" };
-    default:
-      return { label: status, tone: "muted" };
-  }
+  const r = String(s % 60).padStart(2, "0");
+  return h > 0 ? `${h}:${String(m).padStart(2, "0")}:${r}` : `${String(m).padStart(2, "0")}:${r}`;
 }
 
 export function collectVideoTags(rec: VideoRecord): string[] {
-  const set = new Set<string>();
-  rec.enriched?.mergedTags.forEach((t) => set.add(t));
-  rec.overview?.tags.forEach((t) => set.add(t));
-  rec.detailResults.forEach((d) => d.extraTags.forEach((t) => set.add(t)));
-  return Array.from(set);
+  return Array.from(new Set([
+    ...(rec.enriched?.mergedTags ?? []), ...(rec.overview?.tags ?? []),
+    ...(rec.detailResults ?? []).flatMap(d => d.extraTags), ...(rec.manualTags ?? []),
+  ]));
+}
+
+export function videoTitle(video: VideoRecord): string {
+  return video.overview?.title || video.filename;
+}
+
+export function videoTokens(video: VideoRecord): number {
+  return (video.overview?.usage.totalTokens ?? 0)
+    + (video.enriched?.usage.totalTokens ?? 0)
+    + video.detailResults.reduce((sum, d) => sum + d.usage.totalTokens, 0);
+}
+
+export function videoCost(video: VideoRecord): number {
+  return (video.overview?.estimatedCostRmb ?? 0)
+    + (video.enriched?.estimatedCostRmb ?? 0)
+    + video.detailResults.reduce((sum, d) => sum + (d.estimatedCostRmb ?? 0), 0);
+}
+
+export function statusMeta(status: string): { label: string; tone: string } {
+  const tones: Record<string, string> = {
+    idle: "muted", queued: "muted", extracting: "info", extracted: "info",
+    overviewing: "active", overview_done: "warn", detailing: "active", enriching: "active",
+    running: "active", completed: "success", error: "danger", failed: "danger",
+    paused: "warn", cancelled: "muted",
+  };
+  return { label: `status.${status}`, tone: tones[status] ?? "muted" };
 }
