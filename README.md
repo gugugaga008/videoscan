@@ -44,7 +44,7 @@ Your videos never leave your machine. Only the frames you choose to analyze are 
 
 ## Install
 
-Download the latest installer from [**Releases**](https://github.com/YOUR_USERNAME/videoscan/releases):
+Download the latest installer from [**Releases**](https://github.com/gugugaga008/videoscan/releases):
 
 | File | Purpose |
 |---|---|

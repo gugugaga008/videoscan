@@ -44,7 +44,7 @@
 
 ## 安装
 
-从 [**Releases**](https://github.com/YOUR_USERNAME/videoscan/releases) 下载最新安装包：
+从 [**Releases**](https://github.com/gugugaga008/videoscan/releases) 下载最新安装包：
 
 | 文件 | 用途 |
 |---|---|
