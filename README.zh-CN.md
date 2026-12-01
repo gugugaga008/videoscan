@@ -17,9 +17,12 @@
 
 ---
 
-<!-- TODO: 截图就绪后取消注释
 ![VideoScan 工作台](assets/hero-workbench.png)
--->
+
+<p align="center">
+  <img src="assets/library.png" width="49%" alt="媒体库：分析完成的视频卡片">
+  <img src="assets/frame-gallery.png" width="49%" alt="帧画廊：带清晰度评分的真实抽帧">
+</p>
 
 ## 为什么需要 VideoScan
 

@@ -17,9 +17,12 @@ frames are extracted on-device, vision models are yours to choose.
 
 ---
 
-<!-- TODO: 截图就绪后取消注释
 ![VideoScan workbench](assets/hero-workbench.png)
--->
+
+<p align="center">
+  <img src="assets/library.png" width="49%" alt="Media library with analyzed videos">
+  <img src="assets/frame-gallery.png" width="49%" alt="Frame gallery with quality scores">
+</p>
 
 ## Why VideoScan
 
