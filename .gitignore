@@ -26,3 +26,16 @@ Thumbs.db
 !.vscode/extensions.json
 .idea/
 *.log
+
+# ==== 过程性材料：仅本地保留，不入库 ====
+# 验收证据：命令日志、桌面截图、产物指纹
+docs/verification/
+
+# 过程文档：执行计划 / 验收清单 / 交付报告
+docs/00-EXECUTION-PLAN.md
+docs/05-ACCEPTANCE-AND-REVIEW-CHECKLIST.md
+docs/06-DELIVERY-REPORT.md
+docs/09-V1.1-EXECUTION-AND-ACCEPTANCE-CHECKLIST.md
+docs/10-V1.1-DELIVERY-REPORT.md
+docs/12-V1.2-UX-POLISH-AND-ACCEPTANCE-CHECKLIST.md
+docs/13-V1.2-DELIVERY-REPORT.md

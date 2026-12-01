@@ -1,5 +1,0 @@
-$ cargo check --manifest-path src-tauri/Cargo.toml
-Exit code: 0
-
-    Checking videoscan v1.0.0 (E:\tools\videoScan\src-tauri)
-    Finished `dev` profile [unoptimized + debuginfo] target(s) in 1.97s

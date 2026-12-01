@@ -1,8 +1,0 @@
-$ 真实桌面 IPC：项目提示词、SSE、原生导出、追问
-Exit code: 0
-
-PASS 原生 JSON 报告与高清原帧保存
-PASS 项目绑定提示词实际用于请求、细节零重复付费、SSE真实流式合并
-PASS 最终 release 真实追问调用与双时间引用
-Final release data dir E:\tools\videoScan\_tmp\desktop-qa\data
-Release startup { ready: true, theme: 'dark', language: 'zh-CN' }

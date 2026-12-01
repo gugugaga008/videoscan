@@ -1,8 +1,0 @@
-$ 最终 release 二进制启动、重跑、窗口和引导验收
-Exit code: 0
-
-PASS 最终安装包中的 release exe 可启动并正常调用 IPC
-PASS 主动重跑总览产生一次真实 HTTP 请求（区别于断点续跑）
-PASS 标题栏最大化/还原原生窗口控制
-PASS 三步首次引导环境检测、供应商与存储页可重新打开和切换
-PASS JSON 报告原生导出
