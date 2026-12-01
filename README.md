@@ -19,11 +19,6 @@ frames are extracted on-device, vision models are yours to choose.
 
 ![VideoScan workbench](assets/hero-workbench.png)
 
-<p align="center">
-  <img src="assets/library.png" width="49%" alt="Media library with analyzed videos">
-  <img src="assets/frame-gallery.png" width="49%" alt="Frame gallery with quality scores">
-</p>
-
 ## Why VideoScan
 
 You have hours of footage and no time to watch it. VideoScan watches it for you:
@@ -44,6 +39,48 @@ Your videos never leave your machine. Only the frames you choose to analyze are 
 - 🚀 **Instant playback** — three-tier engine (native → probed native → live transcode) opens any codec within ~1.5s, hardware encoders auto-detected.
 - 🛡 **Resilient by design** — automatic image downscaling on oversized payloads, 429 pacing per provider, timestamp self-healing, streaming thinking + answers.
 - 💾 **Local-first data** — SQLite (WAL), portable data root, safe migration, ZIP backups, redacted diagnostics.
+
+## Screenshots
+
+All screenshots are real runs on open-license footage (Mixkit) with actual model calls — no mockups, no staged data.
+
+### The five-mode studio
+
+**① Timeline playback** — the real video with heat/highlight/detail tracks. Story cards highlight and scroll with playback; click any card or track to jump; export clips losslessly.
+
+![Timeline playback](assets/hero-workbench.png)
+
+**② Overview report** — the vision model's time-coded report: overall summary, per-segment descriptions, tags. Fully editable, exportable as Markdown; OCR text in the report jumps straight to that moment.
+
+![Overview report](assets/overview-report.png)
+
+**③ Process inspector** — nothing hidden: each pipeline step's real duration and token cost, the actual System/User prompts sent, raw JSON responses, and a word-level diff where green marks what detail-look added to the first draft.
+
+![Process inspector](assets/process-inspector.png)
+
+**④ Frame gallery** — every extracted frame with its sharpness score and bucket tag (hot / detail / rejected). Zoom, jump to the timestamp, save the original, or set any frame as the cover.
+
+![Frame gallery](assets/frame-gallery.png)
+
+**⑤ Video Q&A** — multi-turn chat grounded in the saved analysis. Answers carry clickable `[MM:SS]` timecodes that jump the player; ranges not covered by keyframes are called out honestly instead of invented.
+
+![Video Q&A](assets/ask-video.png)
+
+### Library & execution
+
+**Media library** — projects, disk folder tree, favorites, tag and duration filters. Cards show the AI description and tags; re-importing is deduplicated by head/tail fingerprint and existing results are kept.
+
+![Media library](assets/library.png)
+
+**Task queue** — local frame extraction and model requests run on two concurrent channels with live progress; queued tasks can be reordered, paused, resumed, and failed tasks resume without re-billing completed stages.
+
+![Task queue](assets/task-queue.png)
+
+### Themes & languages
+
+Dark, light and system themes with instant Chinese ↔ English switching across every screen.
+
+![Light theme, English UI](assets/library-light-en.png)
 
 ## Install
 
